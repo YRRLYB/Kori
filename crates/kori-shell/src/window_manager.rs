@@ -14,9 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos,
     ShowWindowAsync, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_BOTTOM,
-    HWND_TOP, SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SC_MAXIMIZE, SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_SYSCOMMAND,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
 };
 
 static RESTORE_GEN: AtomicU64 = AtomicU64::new(1);
@@ -32,6 +32,7 @@ pub fn allow_external_foreground() {
 struct SavedWindow {
     hwnd: isize,
     was_maximized: bool,
+    was_topmost: bool,
     use_syscommand: bool,
 }
 
@@ -114,10 +115,23 @@ const IGNORED_PROCESSES: &[&str] = &[
     "kori.exe",
 ];
 
+const BROWSER_PROCESSES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+    "360chrome.exe",
+    "qqbrowser.exe",
+    "quark.exe",
+];
+
 /// Minimizes other normal user windows cleanly while keeping live wallpapers, Kori windows,
 /// desktop shell hosts, and background utilities untouched.
 pub fn minimize_other_windows(exclude_hwnds: &[HWND]) -> usize {
-    RESTORE_GEN.fetch_add(1, Ordering::SeqCst);
+    let my_gen = RESTORE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let Ok(mut snap) = SNAPSHOT.lock() else {
         return 0;
     };
@@ -136,7 +150,7 @@ pub fn minimize_other_windows(exclude_hwnds: &[HWND]) -> usize {
 
     let mut ctx = MinimizeCtx {
         self_pid: unsafe { GetCurrentProcessId() },
-        excludes,
+        excludes: excludes.clone(),
         saved: Vec::with_capacity(24),
     };
 
@@ -147,6 +161,17 @@ pub fn minimize_other_windows(exclude_hwnds: &[HWND]) -> usize {
     for sw in &ctx.saved {
         let hwnd = HWND(sw.hwnd as _);
         unsafe {
+            if sw.was_topmost {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             let _ = ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
             if sw.use_syscommand {
                 let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
@@ -155,14 +180,71 @@ pub fn minimize_other_windows(exclude_hwnds: &[HWND]) -> usize {
     }
 
     let count = ctx.saved.len();
-    for sw in ctx.saved {
+    for sw in &ctx.saved {
         if !snap.saved.iter().any(|s| s.hwnd == sw.hwnd) {
-            snap.saved.push(sw);
+            snap.saved.push(*sw);
         }
     }
     if count > 0 && is_initial {
         snap.prev_foreground = prev_fg;
     }
+
+    let verify_targets = ctx.saved;
+    drop(snap);
+
+    // Verification sweep for Chromium / Playwright / Electron windows that defer or ignore
+    // the initial async minimize, or whose sub-windows surface right as Kori opens.
+    if !verify_targets.is_empty() {
+        std::thread::Builder::new()
+            .name("kori-win-min-verify".into())
+            .spawn(move || {
+                for delay_ms in [70u64, 180u64] {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    if RESTORE_GEN.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    unsafe {
+                        for sw in &verify_targets {
+                            let hwnd = HWND(sw.hwnd as _);
+                            if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                                continue;
+                            }
+                            if !IsIconic(hwnd).as_bool() {
+                                if sw.was_topmost {
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        HWND_NOTOPMOST,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                    );
+                                }
+                                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                                let _ = PostMessageW(
+                                    hwnd,
+                                    WM_SYSCOMMAND,
+                                    WPARAM(SC_MINIMIZE as usize),
+                                    LPARAM(0),
+                                );
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    HWND_BOTTOM,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
     count
 }
 
@@ -208,7 +290,25 @@ pub fn restore_minimized_windows(mode: RestoreMode) -> usize {
             if IsIconic(hwnd).as_bool() {
                 if preserve_cur_fg {
                     let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
-                    if let Some(a) = anchor {
+                    if sw.was_maximized {
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_MAXIMIZE as usize),
+                            LPARAM(0),
+                        );
+                    }
+                    if sw.was_topmost {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    } else if let Some(a) = anchor {
                         if hwnd != a {
                             let _ = SetWindowPos(
                                 hwnd,
@@ -223,8 +323,18 @@ pub fn restore_minimized_windows(mode: RestoreMode) -> usize {
                     }
                 } else {
                     let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                    if sw.was_topmost {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
-                let _ = sw.was_maximized;
                 restored += 1;
             }
         }
@@ -321,6 +431,25 @@ fn restore_for_launch_async(saved: Vec<SavedWindow>, my_gen: u64) {
             }
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                if sw.was_maximized {
+                    let _ = PostMessageW(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_MAXIMIZE as usize),
+                        LPARAM(0),
+                    );
+                }
+                if sw.was_topmost {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
         }
         apply_saved_behind_anchor(&saved, anchor);
@@ -570,26 +699,10 @@ unsafe extern "system" fn enum_minimize_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
     let is_sys_proc = proc_name
         .as_deref()
         .is_some_and(|exe| SYSTEM_OVERLAY_PROCESSES.iter().any(|&p| p.eq_ignore_ascii_case(exe)));
-
-    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    if (ex & WS_EX_TOPMOST.0) != 0 && !(is_sys_class && has_min_box) {
-        return BOOL(1);
-    }
-    let is_appwindow = (ex & WS_EX_APPWINDOW.0) != 0;
-    if !is_appwindow
-        && !is_sys_class
-        && ((ex & WS_EX_TOOLWINDOW.0) != 0 || (ex & WS_EX_NOACTIVATE.0) != 0)
-    {
-        return BOOL(1);
-    }
-
-    if !is_appwindow && !is_sys_class && cls != "#32770" {
-        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-            if !owner.0.is_null() {
-                return BOOL(1);
-            }
-        }
-    }
+    let is_browser = proc_name
+        .as_deref()
+        .is_some_and(|exe| BROWSER_PROCESSES.iter().any(|&p| p.eq_ignore_ascii_case(exe)))
+        || cls.eq_ignore_ascii_case("Chrome_WidgetWin_1");
 
     let mut rc = RECT::default();
     if GetWindowRect(hwnd, &mut rc).is_err()
@@ -598,11 +711,41 @@ unsafe extern "system" fn enum_minimize_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
     {
         return BOOL(1);
     }
+    let w_px = rc.right - rc.left;
+    let h_px = rc.bottom - rc.top;
+
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let is_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+    let is_substantial_browser = is_browser && w_px >= 100 && h_px >= 60;
+
+    if is_topmost && !(is_sys_class && has_min_box) && !is_substantial_browser {
+        return BOOL(1);
+    }
+    let is_appwindow = (ex & WS_EX_APPWINDOW.0) != 0;
+    if !is_appwindow
+        && !is_sys_class
+        && !is_substantial_browser
+        && ((ex & WS_EX_TOOLWINDOW.0) != 0 || (ex & WS_EX_NOACTIVATE.0) != 0)
+    {
+        return BOOL(1);
+    }
+    if is_substantial_browser && (ex & WS_EX_NOACTIVATE.0) != 0 && (w_px < 260 || h_px < 160) {
+        return BOOL(1);
+    }
+
+    if !is_appwindow && !is_sys_class && !is_substantial_browser && cls != "#32770" {
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.0.is_null() {
+                return BOOL(1);
+            }
+        }
+    }
 
     ctx.saved.push(SavedWindow {
         hwnd: raw,
         was_maximized: IsZoomed(hwnd).as_bool(),
-        use_syscommand: is_sys_class || is_sys_proc || has_min_box,
+        was_topmost: is_topmost,
+        use_syscommand: is_sys_class || is_sys_proc,
     });
     BOOL(1)
 }

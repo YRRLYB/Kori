@@ -504,6 +504,30 @@ pub(crate) fn is_borderless_fullscreen_window(
         && (!is_zoomed || (style & WS_CAPTION.0) == 0 || (style & WS_POPUP.0) != 0)
 }
 
+fn is_normal_desktop_app_exe(exe_name: &str) -> bool {
+    const NORMAL_APPS: &[&str] = &[
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "arc.exe",
+        "360chrome.exe",
+        "qqbrowser.exe",
+        "quark.exe",
+        "antigravity.exe",
+        "code.exe",
+        "cursor.exe",
+        "explorer.exe",
+        "wechat.exe",
+        "weixin.exe",
+        "qq.exe",
+        "ocs desktop.exe",
+    ];
+    NORMAL_APPS.contains(&exe_name)
+}
+
 pub(crate) fn is_game_process_path(
     full_or_exe_lower: &str,
     covers_monitor: bool,
@@ -622,18 +646,46 @@ pub(crate) fn is_game_process_path(
 }
 
 unsafe fn is_game_or_fullscreen_active(mon_rect: RECT) -> bool {
+    // Early-out: when Kori itself or the Windows desktop shell is in the foreground,
+    // never treat a hidden typing cursor (SPI_SETMOUSEVANISH) or shell clip as a game.
+    let fg = GetForegroundWindow();
+    if !fg.0.is_null() {
+        let fg_cls = window_class(fg);
+        if matches!(
+            fg_cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "KoriDesktopWindow"
+                | "KoriDesktopStage"
+        ) {
+            return false;
+        }
+    }
+
     // Layer 1: Exclusive Direct3D fullscreen (note: QUNS_BUSY occurs on normal Win11 desktop).
     if is_fullscreen_app_active() {
         return true;
     }
 
     // Layer 2: Hidden cursor (typical in FPS / TPS / 3D action games).
-    let mut ci = CURSORINFO {
-        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    if GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
-        return true;
+    // Only check when an external non-shell window is foreground.
+    if !fg.0.is_null() {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            let exe = process_exe_path_lower(pid)
+                .map(|p| p.rsplit('\\').next().unwrap_or(&p).to_string())
+                .unwrap_or_default();
+            if !is_normal_desktop_app_exe(&exe) {
+                return true;
+            }
+        }
     }
 
     // Layer 3: Cursor confined strictly smaller than the active monitor.
@@ -649,22 +701,10 @@ unsafe fn is_game_or_fullscreen_active(mon_rect: RECT) -> bool {
     }
 
     // Layer 4: Foreground game engine class, borderless fullscreen, or game process path/name.
-    let fg = GetForegroundWindow();
     if fg.0.is_null() {
         return false;
     }
     let cls = window_class(fg);
-    if matches!(
-        cls.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "KoriDesktopWindow"
-            | "KoriDesktopStage"
-    ) {
-        return false;
-    }
     if is_game_window_class(&cls) {
         return true;
     }
@@ -691,20 +731,34 @@ unsafe fn is_game_or_fullscreen_active(mon_rect: RECT) -> bool {
 
     let style = GetWindowLongW(fg, GWL_STYLE) as u32;
     let is_zoomed = IsZoomed(fg).as_bool();
-    if is_borderless_fullscreen_window(covers_monitor, is_zoomed, style) {
-        return true;
-    }
 
     let mut pid = 0u32;
     GetWindowThreadProcessId(fg, Some(&mut pid));
     let title_lower = window_title_lower(fg);
     let full_path = process_exe_path_lower(pid);
     let (snap_exe, parents) = process_snapshot_chain(pid);
-    if let Some(proc_id) = full_path.as_deref().or(snap_exe.as_deref()) {
+    let proc_id_opt = full_path.as_deref().or(snap_exe.as_deref());
+    let exe_name = proc_id_opt
+        .map(|p| p.rsplit('\\').next().unwrap_or(p))
+        .unwrap_or("");
+
+    // Normal desktop browsers/IDEs with a title bar (WS_CAPTION) are never games even if resized
+    // close to monitor bounds without clicking Maximize; only true F11/borderless fullscreen counts.
+    if is_normal_desktop_app_exe(exe_name) {
+        if covers_monitor && (style & WS_CAPTION.0) == 0 {
+            return true;
+        }
+        return false;
+    }
+
+    if is_borderless_fullscreen_window(covers_monitor, is_zoomed, style) {
+        return true;
+    }
+
+    if let Some(proc_id) = proc_id_opt {
         if is_game_process_path(proc_id, covers_monitor, &title_lower) {
             return true;
         }
-        let exe_name = proc_id.rsplit('\\').next().unwrap_or(proc_id);
         if is_spawned_by_game_launcher(exe_name, &parents) {
             return true;
         }
@@ -715,6 +769,7 @@ unsafe fn is_game_or_fullscreen_active(mon_rect: RECT) -> bool {
 
 static DBLCLK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static DBLCLK_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static DBLCLK_LAST_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 static DBLCLK_LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
 static DBLCLK_LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -800,14 +855,18 @@ unsafe extern "system" fn mouse_ll_proc(
                 && (pt.y - prev_y).abs() <= 14
             {
                 DBLCLK_LAST_MS.store(0, Ordering::Relaxed);
+                let prev_fire = DBLCLK_LAST_FIRE_MS.load(Ordering::Relaxed);
+                if prev_fire > 0 && now_ms.saturating_sub(prev_fire) < 350 {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+                DBLCLK_LAST_FIRE_MS.store(now_ms, Ordering::Relaxed);
                 let target = DBLCLK_TARGET_HWND.load(Ordering::Relaxed);
                 if target != 0 {
-                    let _ = PostMessageW(
-                        HWND(target as _),
-                        WM_APP_TOGGLE_PANEL,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    let th = HWND(target as _);
+                    // Only summon via blank-desktop double-click when Kori is currently hidden.
+                    if !IsWindowVisible(th).as_bool() {
+                        let _ = PostMessageW(th, WM_APP_TOGGLE_PANEL, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         } else {

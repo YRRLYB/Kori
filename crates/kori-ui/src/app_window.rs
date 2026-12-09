@@ -63,18 +63,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, HMENU,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    MF_SEPARATOR,
-    MF_STRING, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer, LoadCursorW,
+    PeekMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    CS_DBLCLKS, HMENU, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEALL, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -112,6 +111,22 @@ enum WindowOp {
         h: i32,
     },
     Destroy,
+}
+
+unsafe fn is_desktop_shell_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        cls.as_str(),
+        "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32" | "KoriDesktopStage"
+    )
 }
 
 unsafe fn ensure_not_topmost(hwnd: HWND) {
@@ -175,16 +190,6 @@ fn apply_window_op(hwnd: HWND, op: WindowOp) {
                 let _ = SetWindowPos(hwnd, HWND_TOPMOST, wx, wy, ww, wh, SWP_NOACTIVATE);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 force_foreground(hwnd);
-                ensure_not_topmost(hwnd);
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
                 let _ = SetTimer(hwnd, TIMER_CARET, CARET_BLINK_MS, None);
             }
             CTRL.with(|slot| {
@@ -334,6 +339,7 @@ struct Controller {
     pending_restore_mode: Option<RestoreMode>,
     hover: HitTarget,
     pressed: HitTarget,
+    lbutton_down_on_panel: bool,
     last_down_pos: Option<(f32, f32)>,
     last_item_click: Option<(Instant, String)>,
     drag: DragInteraction,
@@ -518,6 +524,7 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
             pending_restore_mode: None,
             hover: HitTarget::None,
             pressed: HitTarget::None,
+            lbutton_down_on_panel: false,
             last_down_pos: None,
             last_item_click: None,
             drag: DragInteraction::None,
@@ -1480,6 +1487,9 @@ impl Controller {
         self.pending_restore_mode = None;
         self.animating_out = false;
         self.launching_active = false;
+        self.lbutton_down_on_panel = false;
+        self.pressed = HitTarget::None;
+        self.last_down_pos = None;
         self.panel_visible = false;
         self.reset_search_state();
         if self.last_wallpaper_check.elapsed() >= Duration::from_secs(30) || self.palette.is_none() {
@@ -1571,6 +1581,9 @@ impl Controller {
             let _ = KillTimer(self.hwnd, TIMER_CARET);
         }
         self.launching_active = false;
+        self.lbutton_down_on_panel = false;
+        self.pressed = HitTarget::None;
+        self.last_down_pos = None;
         self.select_all = false;
         self.preview_item = None;
         self.preview_text = None;
@@ -1595,6 +1608,9 @@ impl Controller {
             let _ = KillTimer(self.hwnd, TIMER_LONG_PRESS);
             let _ = KillTimer(self.hwnd, TIMER_CARET);
         }
+        self.lbutton_down_on_panel = false;
+        self.pressed = HitTarget::None;
+        self.last_down_pos = None;
         self.select_all = false;
         self.preview_item = None;
         self.preview_text = None;
@@ -2792,6 +2808,7 @@ unsafe extern "system" fn wnd_proc(
             CTRL.with(|slot| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     if let Some(ctrl) = guard.as_mut() {
+                        ctrl.lbutton_down_on_panel = false;
                         if !matches!(ctrl.drag, DragInteraction::None) {
                             ctrl.drag = DragInteraction::None;
                             ctrl.pressed = HitTarget::None;
@@ -2900,6 +2917,7 @@ unsafe extern "system" fn wnd_proc(
                 None
             });
             if let Some(path) = drag_path {
+                ensure_not_topmost(hwnd);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = restore_minimized_windows(RestoreMode::ForLaunch);
                 let _ = ReleaseCapture();
@@ -2930,6 +2948,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(ctrl) = guard.as_mut() {
                         let (x, y) = ctrl.dip_from_lparam(lparam);
                         let hit = hit_test(&ctrl.layout, x, y);
+                        ctrl.lbutton_down_on_panel = true;
                         ctrl.pressed = hit;
                         ctrl.last_down_pos = Some((x, y));
                         if let HitTarget::Item(idx) = hit {
@@ -2996,6 +3015,7 @@ unsafe extern "system" fn wnd_proc(
                 let mut out = UpLaunch::None;
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     if let Some(ctrl) = guard.as_mut() {
+                        let had_down = std::mem::replace(&mut ctrl.lbutton_down_on_panel, false);
                         if matches!(ctrl.drag, DragInteraction::Reordering { .. }) {
                             let (x, y) = ctrl.dip_from_lparam(lparam);
                             ctrl.handle_reorder_move(x, y, true);
@@ -3019,9 +3039,15 @@ unsafe extern "system" fn wnd_proc(
                         ctrl.press_spring.set_target(1.0);
                         ctrl.last_frame = Instant::now();
 
-                        if hit == was_pressed {
+                        if had_down && hit == was_pressed {
                             match hit {
-                                HitTarget::None if !moved_far => ctrl.hide_panel(),
+                                HitTarget::None
+                                    if !moved_far
+                                        && ctrl.shown_at.elapsed()
+                                            >= Duration::from_millis(200) =>
+                                {
+                                    ctrl.hide_panel()
+                                }
                                 HitTarget::None => {}
                                 HitTarget::StatusClean => ctrl.toggle_clean_desktop(),
                                 HitTarget::StatusTheme => ctrl.cycle_theme_mode(),
@@ -3427,11 +3453,23 @@ unsafe extern "system" fn wnd_proc(
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
             if !active {
-                ensure_not_topmost(hwnd);
+                let next_hwnd = HWND(lparam.0 as _);
+                let desktop_reclaim = is_desktop_shell_hwnd(next_hwnd);
+                let mut should_refocus = false;
+                let mut should_drop_topmost = true;
                 CTRL.with(|slot| {
                     if let Ok(mut guard) = slot.try_borrow_mut() {
                         if let Some(ctrl) = guard.as_mut() {
-                            if !ctrl.context_menu_open
+                            if desktop_reclaim
+                                && !ctrl.context_menu_open
+                                && ctrl.panel_visible
+                                && !ctrl.animating_out
+                                && !ctrl.launching_active
+                                && ctrl.shown_at.elapsed() < Duration::from_millis(650)
+                            {
+                                should_refocus = true;
+                                should_drop_topmost = false;
+                            } else if !ctrl.context_menu_open
                                 && ctrl.panel_visible
                                 && !ctrl.animating_out
                                 && (ctrl.launching_active
@@ -3443,6 +3481,11 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 });
+                if should_refocus {
+                    force_foreground(hwnd);
+                } else if should_drop_topmost {
+                    ensure_not_topmost(hwnd);
+                }
             }
             LRESULT(0)
         }
