@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::PWSTR;
@@ -20,6 +20,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static RESTORE_GEN: AtomicU64 = AtomicU64::new(1);
+static STAGE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Registers `KoriDesktopStage` so window management always keeps it pinned strictly at `HWND_BOTTOM`.
+pub fn register_stage_hwnd(hwnd: HWND) {
+    STAGE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+/// Ensures `KoriDesktopStage` stays below every normal application window.
+pub fn sink_stage_to_bottom() {
+    let raw = STAGE_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let stage = HWND(raw as _);
+    unsafe {
+        if IsWindow(stage).as_bool() && IsWindowVisible(stage).as_bool() {
+            let _ = SetWindowPos(
+                stage,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
 
 /// Allows an external process about to be launched from Kori to take foreground focus cleanly.
 pub fn allow_external_foreground() {
@@ -228,23 +256,16 @@ pub fn minimize_other_windows(exclude_hwnds: &[HWND]) -> usize {
                                     WPARAM(SC_MINIMIZE as usize),
                                     LPARAM(0),
                                 );
-                                let _ = SetWindowPos(
-                                    hwnd,
-                                    HWND_BOTTOM,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                                );
                             }
                         }
+                        sink_stage_to_bottom();
                     }
                 }
             })
             .ok();
     }
 
+    sink_stage_to_bottom();
     count
 }
 
@@ -355,6 +376,7 @@ pub fn restore_minimized_windows(mode: RestoreMode) -> usize {
             }
         }
     }
+    sink_stage_to_bottom();
     restored
 }
 
@@ -372,24 +394,25 @@ unsafe fn resolve_launch_anchor(saved: &[SavedWindow]) -> Option<HWND> {
 }
 
 unsafe fn apply_saved_behind_anchor(saved: &[SavedWindow], anchor: Option<HWND>) {
-    for sw in saved.iter().rev() {
-        let hwnd = HWND(sw.hwnd as _);
-        if !IsWindow(hwnd).as_bool() {
-            continue;
-        }
-        let insert_after = anchor.filter(|&a| a != hwnd).unwrap_or(HWND_BOTTOM);
-        let _ = SetWindowPos(
-            hwnd,
-            insert_after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
+    // Only reorder saved windows behind a real foreground anchor; never push normal user apps
+    // to HWND_BOTTOM because that places them underneath KoriDesktopStage!
     if let Some(a) = anchor {
         if IsWindow(a).as_bool() {
+            for sw in saved.iter().rev() {
+                let hwnd = HWND(sw.hwnd as _);
+                if !IsWindow(hwnd).as_bool() || hwnd == a {
+                    continue;
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    a,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             let _ = SetWindowPos(
                 a,
                 HWND_TOP,
@@ -402,6 +425,7 @@ unsafe fn apply_saved_behind_anchor(saved: &[SavedWindow], anchor: Option<HWND>)
             let _ = BringWindowToTop(a);
         }
     }
+    sink_stage_to_bottom();
 }
 
 fn restore_for_launch_async(saved: Vec<SavedWindow>, my_gen: u64) {

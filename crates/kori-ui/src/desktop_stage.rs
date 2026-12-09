@@ -7,7 +7,7 @@ use kori_shell::actions::{
 use kori_shell::desktop_icons::{find_desktop_owner, reattach_desktop_owner};
 use kori_shell::hooks::set_stage_icon_screen_rects;
 use kori_shell::icons::DecodedImage;
-use kori_shell::window_manager::allow_external_foreground;
+use kori_shell::window_manager::{allow_external_foreground, register_stage_hwnd};
 use kori_shell::WM_APP_STAGE_SYNC;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -186,6 +186,7 @@ impl DesktopStage {
             if let Some(owner) = find_desktop_owner() {
                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
             }
+            register_stage_hwnd(hwnd);
             let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 160, 160, SWP_NOACTIVATE);
 
             let state = Box::new(StageState {
@@ -810,8 +811,13 @@ unsafe extern "system" fn stage_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let launch_path = STAGE.with(|s| {
-                let mut out: Option<PathBuf> = None;
+            enum StageDownAction {
+                None,
+                Launch(PathBuf),
+                BeginPending,
+            }
+            let action = STAGE.with(|s| {
+                let mut out = StageDownAction::None;
                 if let Ok(mut guard) = s.try_borrow_mut() {
                     if let Some(st) = guard.as_mut() {
                         let (x, y) = st.dip_from_lparam(lparam);
@@ -832,16 +838,15 @@ unsafe extern "system" fn stage_wnd_proc(
                                 st.selected = None;
                                 st.drag = StageDragMode::None;
                                 st.invalidate();
-                                out = st.items.get(idx).map(|item| item.path.clone());
+                                if let Some(item) = st.items.get(idx) {
+                                    out = StageDownAction::Launch(item.path.clone());
+                                }
                             } else {
                                 st.last_click = Some((Instant::now(), idx, x, y));
                                 st.selected = Some(idx);
-                                let _ = SetFocus(hwnd);
                                 st.drag = StageDragMode::Pending { idx, sx: x, sy: y };
-                                SetCapture(hwnd);
-                                let _ =
-                                    SetTimer(hwnd, TIMER_STAGE_LONG_PRESS, STAGE_LONG_PRESS_MS, None);
                                 st.invalidate();
+                                out = StageDownAction::BeginPending;
                             }
                         } else {
                             st.last_click = None;
@@ -852,11 +857,19 @@ unsafe extern "system" fn stage_wnd_proc(
                 }
                 out
             });
-            if let Some(path) = launch_path {
-                let _ = KillTimer(hwnd, TIMER_STAGE_LONG_PRESS);
-                let _ = ReleaseCapture();
-                allow_external_foreground();
-                let _ = open_item(&path);
+            match action {
+                StageDownAction::Launch(path) => {
+                    let _ = KillTimer(hwnd, TIMER_STAGE_LONG_PRESS);
+                    let _ = ReleaseCapture();
+                    allow_external_foreground();
+                    let _ = open_item(&path);
+                }
+                StageDownAction::BeginPending => {
+                    let _ = SetFocus(hwnd);
+                    SetCapture(hwnd);
+                    let _ = SetTimer(hwnd, TIMER_STAGE_LONG_PRESS, STAGE_LONG_PRESS_MS, None);
+                }
+                StageDownAction::None => {}
             }
             LRESULT(0)
         }
@@ -867,7 +880,13 @@ unsafe extern "system" fn stage_wnd_proc(
                     if let Some(st) = guard.as_mut() {
                         st.selected = None;
                         st.hover = None;
-                        st.last_click = None;
+                        if st
+                            .last_click
+                            .map(|(t, _, _, _)| t.elapsed() > Duration::from_millis(300))
+                            .unwrap_or(true)
+                        {
+                            st.last_click = None;
+                        }
                         st.drag = StageDragMode::None;
                         st.invalidate();
                     }
@@ -883,13 +902,30 @@ unsafe extern "system" fn stage_wnd_proc(
                         if let Some(st) = guard.as_mut() {
                             st.selected = None;
                             st.hover = None;
-                            st.last_click = None;
+                            if st
+                                .last_click
+                                .map(|(t, _, _, _)| t.elapsed() > Duration::from_millis(300))
+                                .unwrap_or(true)
+                            {
+                                st.last_click = None;
+                            }
                             st.drag = StageDragMode::None;
                             st.invalidate();
                         }
                     }
                 });
             }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | SWP_NOACTIVATE,
+            );
             LRESULT(0)
         }
         WM_KEYDOWN => {

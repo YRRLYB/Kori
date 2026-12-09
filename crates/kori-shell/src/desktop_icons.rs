@@ -27,6 +27,7 @@ pub fn find_desktop_owner() -> Option<HWND> {
                     }
                 }
                 // Windows 11 24H2 / Wallpaper Engine may host SHELLDLL_DefView inside a child WorkerW of Progman.
+                // Always return the top-level Progman owner because GWLP_HWNDPARENT requires a top-level HWND.
                 let workerw_cls = wide_null("WorkerW");
                 let mut child = HWND::default();
                 while let Ok(w) = FindWindowExW(progman, child, PCWSTR(workerw_cls.as_ptr()), None) {
@@ -35,7 +36,7 @@ pub fn find_desktop_owner() -> Option<HWND> {
                     }
                     if let Ok(defview) = FindWindowExW(w, None, PCWSTR(defview_cls.as_ptr()), None) {
                         if !defview.0.is_null() {
-                            return Some(w);
+                            return Some(progman);
                         }
                     }
                     child = w;
