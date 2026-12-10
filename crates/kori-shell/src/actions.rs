@@ -28,10 +28,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    InsertMenuW, RegisterClassW, SetForegroundWindow, TrackPopupMenuEx, HMENU, MF_BYPOSITION,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
-    WNDCLASSW, WS_POPUP,
+    InsertMenuW, IsWindowVisible, RegisterClassW, SetForegroundWindow, TrackPopupMenuEx, HMENU,
+    MF_BYPOSITION, MF_POPUP, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,7 @@ pub enum ContextMenuResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopBgMenuResult {
     None,
+    OpenKori,
     AddFiles,
     AddFolder,
     ToggleTheme,
@@ -103,8 +104,13 @@ unsafe fn create_menu_host_window(owner: HWND, screen_x: i32, screen_y: i32) -> 
         };
         let _ = RegisterClassW(&wc);
     });
+    let effective_owner = if !owner.0.is_null() && IsWindowVisible(owner).as_bool() {
+        owner
+    } else {
+        HWND::default()
+    };
     CreateWindowExW(
-        WINDOW_EX_STYLE(0),
+        WS_EX_TOOLWINDOW,
         PCWSTR(class_w.as_ptr()),
         PCWSTR::null(),
         WS_POPUP,
@@ -112,7 +118,7 @@ unsafe fn create_menu_host_window(owner: HWND, screen_x: i32, screen_y: i32) -> 
         screen_y,
         0,
         0,
-        owner,
+        effective_owner,
         None,
         hinst,
         None,
@@ -545,7 +551,9 @@ pub fn show_native_desktop_background_menu(
     theme_label: &str,
     clean_desktop: bool,
     has_custom_order: bool,
+    show_open_kori: bool,
 ) -> DesktopBgMenuResult {
+    const ID_OPEN_KORI: u32 = 0x7F0F;
     const ID_ADD_FILES: u32 = 0x7F10;
     const ID_ADD_FOLDER: u32 = 0x7F11;
     const ID_TOGGLE_THEME: u32 = 0x7F12;
@@ -554,6 +562,17 @@ pub fn show_native_desktop_background_menu(
 
     let prepend_kori_items = |hmenu: HMENU, add_separator: bool| unsafe {
         let mut pos = 0u32;
+        if show_open_kori {
+            let open_lbl = wide_null("打开 Kori 桌面");
+            let _ = InsertMenuW(
+                hmenu,
+                pos,
+                MF_BYPOSITION | MF_STRING,
+                ID_OPEN_KORI as usize,
+                PCWSTR(open_lbl.as_ptr()),
+            );
+            pos += 1;
+        }
         let add_f = wide_null("添加外部文件到 Kori...");
         let _ = InsertMenuW(
             hmenu,
@@ -617,6 +636,7 @@ pub fn show_native_desktop_background_menu(
 
     let map_kori_cmd = |cmd: u32| -> Option<DesktopBgMenuResult> {
         match cmd {
+            ID_OPEN_KORI => Some(DesktopBgMenuResult::OpenKori),
             ID_ADD_FILES => Some(DesktopBgMenuResult::AddFiles),
             ID_ADD_FOLDER => Some(DesktopBgMenuResult::AddFolder),
             ID_TOGGLE_THEME => Some(DesktopBgMenuResult::ToggleTheme),
@@ -627,6 +647,11 @@ pub fn show_native_desktop_background_menu(
     };
 
     unsafe {
+        let invoke_hwnd = if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() {
+            hwnd
+        } else {
+            HWND::default()
+        };
         let folder: Option<IShellFolder> = user_desktop_dir()
             .and_then(|dir| {
                 let wide = wide_null(&dir.to_string_lossy());
@@ -645,7 +670,7 @@ pub fn show_native_desktop_background_menu(
             .or_else(|| SHGetDesktopFolder().ok());
 
         if let Some(shell_folder) = folder {
-            if let Ok(ctx_menu) = shell_folder.CreateViewObject::<_, IContextMenu>(hwnd) {
+            if let Ok(ctx_menu) = shell_folder.CreateViewObject::<_, IContextMenu>(invoke_hwnd) {
                 if let Ok(hmenu) = CreatePopupMenu() {
                     let _ = ctx_menu.QueryContextMenu(hmenu, 0, 1, 0x7000, CMF_NORMAL);
                     prepend_kori_items(hmenu, true);
@@ -658,7 +683,7 @@ pub fn show_native_desktop_background_menu(
                         let info = CMINVOKECOMMANDINFO {
                             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
                             fMask: 0,
-                            hwnd,
+                            hwnd: invoke_hwnd,
                             lpVerb: PCSTR(verb),
                             lpParameters: PCSTR::null(),
                             lpDirectory: PCSTR::null(),
@@ -680,14 +705,20 @@ pub fn show_native_desktop_background_menu(
         // Graceful fallback if Shell desktop folder binding is unavailable.
         if let Ok(hmenu) = CreatePopupMenu() {
             prepend_kori_items(hmenu, false);
+            let host = create_menu_host_window(hwnd, screen_x, screen_y);
+            let track_hwnd = host.unwrap_or(hwnd);
+            let _ = SetForegroundWindow(track_hwnd);
             let cmd = TrackPopupMenuEx(
                 hmenu,
                 (TPM_LEFTALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
                 screen_x,
                 screen_y,
-                hwnd,
+                track_hwnd,
                 None,
             );
+            if let Some(h) = host {
+                let _ = DestroyWindow(h);
+            }
             let _ = DestroyMenu(hmenu);
             if cmd.0 > 0 {
                 if let Some(kori_res) = map_kori_cmd(cmd.0 as u32) {
@@ -704,6 +735,11 @@ pub fn show_native_desktop_background_menu(
 pub fn pick_external_files(hwnd: HWND) -> Vec<PathBuf> {
     let mut out = Vec::new();
     unsafe {
+        let dialog_owner = if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() {
+            hwnd
+        } else {
+            HWND::default()
+        };
         let Ok(dialog): windows::core::Result<IFileOpenDialog> =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
         else {
@@ -719,7 +755,7 @@ pub fn pick_external_files(hwnd: HWND) -> Vec<PathBuf> {
         }
         let title = wide_null("选择要收到 Kori 的文件（不移动原文件）");
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
-        if dialog.Show(hwnd).is_ok() {
+        if dialog.Show(dialog_owner).is_ok() {
             if let Ok(items) = dialog.GetResults() {
                 if let Ok(count) = items.GetCount() {
                     for i in 0..count {
@@ -744,6 +780,11 @@ pub fn pick_external_files(hwnd: HWND) -> Vec<PathBuf> {
 /// Open the native Windows folder picker to collect an external folder into Kori.
 pub fn pick_external_folder(hwnd: HWND) -> Option<PathBuf> {
     unsafe {
+        let dialog_owner = if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() {
+            hwnd
+        } else {
+            HWND::default()
+        };
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         if let Ok(opts) = dialog.GetOptions() {
@@ -751,7 +792,7 @@ pub fn pick_external_folder(hwnd: HWND) -> Option<PathBuf> {
         }
         let title = wide_null("选择要收到 Kori 的文件夹（不移动原位置）");
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
-        dialog.Show(hwnd).ok()?;
+        dialog.Show(dialog_owner).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let path = pwstr.to_string().ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);

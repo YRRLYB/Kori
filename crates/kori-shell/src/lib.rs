@@ -21,6 +21,7 @@ pub const WM_APP_STAGE_SYNC: u32 = 0x8008;
 pub const WM_APP_LAUNCH_READY: u32 = 0x8009;
 pub const WM_APP_GAME_HIDE: u32 = 0x800A;
 pub const WM_APP_SEARCH_READY: u32 = 0x800B;
+pub const WM_APP_DESKTOP_RCLICK: u32 = 0x800C;
 
 pub(crate) fn wide_null(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

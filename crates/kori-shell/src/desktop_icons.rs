@@ -12,6 +12,10 @@ static DESIRED_HIDDEN: AtomicBool = AtomicBool::new(false);
 static SHIELD_RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST_LISTVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 
+pub fn is_desktop_icons_hidden() -> bool {
+    HIDDEN_BY_KORI.load(Ordering::Relaxed)
+}
+
 pub fn find_desktop_owner() -> Option<HWND> {
     let progman_cls = wide_null("Progman");
     let defview_cls = wide_null("SHELLDLL_DefView");

@@ -1,4 +1,5 @@
-use crate::{WM_APP_GAME_HIDE, WM_APP_HOTCORNER, WM_APP_TOGGLE_PANEL};
+use crate::desktop_icons::is_desktop_icons_hidden;
+use crate::{WM_APP_DESKTOP_RCLICK, WM_APP_GAME_HIDE, WM_APP_HOTCORNER, WM_APP_TOGGLE_PANEL};
 use kori_core::HotCorner;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,7 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, IsZoomed, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
     WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_PARENT, GA_ROOT, GA_ROOTOWNER, GWL_STYLE,
-    HHOOK, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONUP, WS_CAPTION, WS_POPUP,
+    HHOOK, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION,
+    WS_POPUP,
 };
 
 static GAME_SUPPRESSED_GLOBAL: AtomicBool = AtomicBool::new(false);
@@ -772,6 +774,9 @@ static DBLCLK_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static DBLCLK_LAST_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 static DBLCLK_LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
 static DBLCLK_LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+static RCLK_DOWN_VALID: AtomicBool = AtomicBool::new(false);
+static RCLK_DOWN_X: AtomicI32 = AtomicI32::new(i32::MIN);
+static RCLK_DOWN_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 /// Zero-allocation low-level mouse hook that summons Kori when double-clicking
@@ -871,6 +876,45 @@ unsafe extern "system" fn mouse_ll_proc(
             }
         } else {
             DBLCLK_LAST_MS.store(0, Ordering::Relaxed);
+        }
+    } else if code >= 0 && wparam.0 as u32 == WM_RBUTTONDOWN && lparam.0 != 0 {
+        if GAME_SUPPRESSED_GLOBAL.load(Ordering::Relaxed) || !is_desktop_icons_hidden() {
+            RCLK_DOWN_VALID.store(false, Ordering::Relaxed);
+        } else {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let pt = info.pt;
+            let target = DBLCLK_TARGET_HWND.load(Ordering::Relaxed);
+            let panel_hidden = target != 0 && !IsWindowVisible(HWND(target as _)).as_bool();
+            if panel_hidden && is_desktop_blank_at(pt) {
+                RCLK_DOWN_X.store(pt.x, Ordering::Relaxed);
+                RCLK_DOWN_Y.store(pt.y, Ordering::Relaxed);
+                RCLK_DOWN_VALID.store(true, Ordering::Relaxed);
+            } else {
+                RCLK_DOWN_VALID.store(false, Ordering::Relaxed);
+            }
+        }
+    } else if code >= 0 && wparam.0 as u32 == WM_RBUTTONUP && lparam.0 != 0 {
+        let was_valid = RCLK_DOWN_VALID.swap(false, Ordering::Relaxed);
+        if was_valid && !GAME_SUPPRESSED_GLOBAL.load(Ordering::Relaxed) && is_desktop_icons_hidden()
+        {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let pt = info.pt;
+            let dx = (pt.x - RCLK_DOWN_X.load(Ordering::Relaxed)).abs();
+            let dy = (pt.y - RCLK_DOWN_Y.load(Ordering::Relaxed)).abs();
+            if dx <= 8 && dy <= 8 && is_desktop_blank_at(pt) {
+                let target = DBLCLK_TARGET_HWND.load(Ordering::Relaxed);
+                if target != 0 {
+                    let th = HWND(target as _);
+                    if !IsWindowVisible(th).as_bool() {
+                        let _ = PostMessageW(
+                            th,
+                            WM_APP_DESKTOP_RCLICK,
+                            WPARAM(pt.x as i32 as usize),
+                            LPARAM(pt.y as isize),
+                        );
+                    }
+                }
+            }
         }
     }
     CallNextHookEx(None, code, wparam, lparam)

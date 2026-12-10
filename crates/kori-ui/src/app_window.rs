@@ -39,9 +39,9 @@ use kori_shell::window_manager::{
     RestoreMode,
 };
 use kori_shell::{
-    WM_APP_DESKTOP_CHANGED, WM_APP_GAME_HIDE, WM_APP_HOTCORNER, WM_APP_ICON_READY,
-    WM_APP_LAUNCH_READY, WM_APP_PREVIEW_READY, WM_APP_SEARCH_READY, WM_APP_STAGE_SYNC,
-    WM_APP_TOGGLE_PANEL, WM_APP_TRAY_EVENT,
+    WM_APP_DESKTOP_CHANGED, WM_APP_DESKTOP_RCLICK, WM_APP_GAME_HIDE, WM_APP_HOTCORNER,
+    WM_APP_ICON_READY, WM_APP_LAUNCH_READY, WM_APP_PREVIEW_READY, WM_APP_SEARCH_READY,
+    WM_APP_STAGE_SYNC, WM_APP_TOGGLE_PANEL, WM_APP_TRAY_EVENT,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -2525,6 +2525,86 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_DESKTOP_RCLICK => {
+            let sx = wparam.0 as i32;
+            let sy = lparam.0 as i32;
+            let menu_info = CTRL.with(|slot| {
+                slot.try_borrow_mut().ok().and_then(|mut guard| {
+                    guard.as_mut().and_then(|ctrl| {
+                        if ctrl.panel_visible || ctrl.context_menu_open {
+                            return None;
+                        }
+                        ctrl.context_menu_open = true;
+                        let has_custom = !ctrl.app_state.custom_order.is_empty()
+                            || !ctrl.app_state.hero_paths.is_empty()
+                            || ctrl.app_state.stage_origin.is_some()
+                            || !ctrl.app_state.stage_positions.is_empty();
+                        Some((
+                            ctrl.app_state.theme_mode.label(),
+                            ctrl.app_state.clean_desktop,
+                            has_custom,
+                        ))
+                    })
+                })
+            });
+            if let Some((theme_label, clean, has_custom)) = menu_info {
+                let res = show_native_desktop_background_menu(
+                    hwnd,
+                    sx,
+                    sy,
+                    theme_label,
+                    clean,
+                    has_custom,
+                    true,
+                );
+                let picked_paths: Vec<PathBuf> = match res {
+                    DesktopBgMenuResult::AddFiles => pick_external_files(hwnd),
+                    DesktopBgMenuResult::AddFolder => {
+                        pick_external_folder(hwnd).into_iter().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let op = CTRL.with(|slot| {
+                    let Ok(mut guard) = slot.try_borrow_mut() else {
+                        return None;
+                    };
+                    let ctrl = guard.as_mut()?;
+                    ctrl.context_menu_open = false;
+                    match res {
+                        DesktopBgMenuResult::OpenKori => ctrl.toggle_panel(false),
+                        DesktopBgMenuResult::AddFiles | DesktopBgMenuResult::AddFolder => {
+                            ctrl.collect_external_paths(&picked_paths);
+                            None
+                        }
+                        DesktopBgMenuResult::ToggleTheme => {
+                            ctrl.cycle_theme_mode();
+                            None
+                        }
+                        DesktopBgMenuResult::ToggleCleanDesktop => {
+                            ctrl.toggle_clean_desktop();
+                            None
+                        }
+                        DesktopBgMenuResult::ResetOrder => {
+                            ctrl.app_state.reset_custom_order();
+                            let _ = ctrl.app_state.save(&ctrl.state_path);
+                            ctrl.sync_desktop_stage();
+                            ctrl.rebuild_layout();
+                            None
+                        }
+                        DesktopBgMenuResult::ExecutedNative => {
+                            ctrl.refresh_wallpaper_if_needed(false);
+                            ctrl.reload_desktop();
+                            None
+                        }
+                        DesktopBgMenuResult::None => None,
+                    }
+                });
+                if let Some(op) = op {
+                    apply_window_op(hwnd, op);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_TOGGLE_PANEL => {
             let op = CTRL.with(|slot| {
                 slot.try_borrow_mut()
@@ -3453,6 +3533,7 @@ unsafe extern "system" fn wnd_proc(
                     theme_label,
                     clean,
                     has_custom,
+                    false,
                 );
                 let picked_paths: Vec<PathBuf> = match res {
                     DesktopBgMenuResult::AddFiles => pick_external_files(hwnd),
@@ -3467,6 +3548,9 @@ unsafe extern "system" fn wnd_proc(
                         if let Some(ctrl) = guard.as_mut() {
                             ctrl.context_menu_open = false;
                             match res {
+                                DesktopBgMenuResult::OpenKori => {
+                                    refocus = ctrl.panel_visible;
+                                }
                                 DesktopBgMenuResult::AddFiles | DesktopBgMenuResult::AddFolder => {
                                     ctrl.collect_external_paths(&picked_paths);
                                     refocus = ctrl.panel_visible;
