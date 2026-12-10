@@ -54,6 +54,7 @@ pub enum DesktopBgMenuResult {
     ToggleTheme,
     ToggleCleanDesktop,
     ResetOrder,
+    UndoResetOrder,
     ExecutedNative,
 }
 
@@ -551,6 +552,7 @@ pub fn show_native_desktop_background_menu(
     theme_label: &str,
     clean_desktop: bool,
     has_custom_order: bool,
+    can_undo_reset: bool,
     show_open_kori: bool,
 ) -> DesktopBgMenuResult {
     const ID_OPEN_KORI: u32 = 0x7F0F;
@@ -559,6 +561,7 @@ pub fn show_native_desktop_background_menu(
     const ID_TOGGLE_THEME: u32 = 0x7F12;
     const ID_TOGGLE_CLEAN: u32 = 0x7F13;
     const ID_RESET_ORDER: u32 = 0x7F14;
+    const ID_UNDO_RESET_ORDER: u32 = 0x7F15;
 
     let prepend_kori_items = |hmenu: HMENU, add_separator: bool| unsafe {
         let mut pos = 0u32;
@@ -617,6 +620,18 @@ pub fn show_native_desktop_background_menu(
         );
         pos += 1;
 
+        if can_undo_reset {
+            let undo_lbl = wide_null("撤销：恢复刚才的排列 (Ctrl+Z)");
+            let _ = InsertMenuW(
+                hmenu,
+                pos,
+                MF_BYPOSITION | MF_STRING,
+                ID_UNDO_RESET_ORDER as usize,
+                PCWSTR(undo_lbl.as_ptr()),
+            );
+            pos += 1;
+        }
+
         if has_custom_order {
             let reset_lbl = wide_null("恢复默认排列");
             let _ = InsertMenuW(
@@ -642,6 +657,7 @@ pub fn show_native_desktop_background_menu(
             ID_TOGGLE_THEME => Some(DesktopBgMenuResult::ToggleTheme),
             ID_TOGGLE_CLEAN => Some(DesktopBgMenuResult::ToggleCleanDesktop),
             ID_RESET_ORDER => Some(DesktopBgMenuResult::ResetOrder),
+            ID_UNDO_RESET_ORDER => Some(DesktopBgMenuResult::UndoResetOrder),
             _ => None,
         }
     };

@@ -2535,19 +2535,16 @@ unsafe extern "system" fn wnd_proc(
                             return None;
                         }
                         ctrl.context_menu_open = true;
-                        let has_custom = !ctrl.app_state.custom_order.is_empty()
-                            || !ctrl.app_state.hero_paths.is_empty()
-                            || ctrl.app_state.stage_origin.is_some()
-                            || !ctrl.app_state.stage_positions.is_empty();
                         Some((
                             ctrl.app_state.theme_mode.label(),
                             ctrl.app_state.clean_desktop,
-                            has_custom,
+                            ctrl.app_state.has_custom_order(),
+                            ctrl.app_state.has_reset_backup(),
                         ))
                     })
                 })
             });
-            if let Some((theme_label, clean, has_custom)) = menu_info {
+            if let Some((theme_label, clean, has_custom, can_undo)) = menu_info {
                 let res = show_native_desktop_background_menu(
                     hwnd,
                     sx,
@@ -2555,6 +2552,7 @@ unsafe extern "system" fn wnd_proc(
                     theme_label,
                     clean,
                     has_custom,
+                    can_undo,
                     true,
                 );
                 let picked_paths: Vec<PathBuf> = match res {
@@ -2589,6 +2587,14 @@ unsafe extern "system" fn wnd_proc(
                             let _ = ctrl.app_state.save(&ctrl.state_path);
                             ctrl.sync_desktop_stage();
                             ctrl.rebuild_layout();
+                            None
+                        }
+                        DesktopBgMenuResult::UndoResetOrder => {
+                            if ctrl.app_state.undo_reset_custom_order() {
+                                let _ = ctrl.app_state.save(&ctrl.state_path);
+                                ctrl.sync_desktop_stage();
+                                ctrl.rebuild_layout();
+                            }
                             None
                         }
                         DesktopBgMenuResult::ExecutedNative => {
@@ -3434,10 +3440,8 @@ unsafe extern "system" fn wnd_proc(
                         let (x, y) = ctrl.dip_from_lparam(lparam);
                         let hit = hit_test(&ctrl.layout, x, y);
                         ctrl.context_menu_open = true;
-                        let has_custom = !ctrl.app_state.custom_order.is_empty()
-                            || !ctrl.app_state.hero_paths.is_empty()
-                            || ctrl.app_state.stage_origin.is_some()
-                            || !ctrl.app_state.stage_positions.is_empty();
+                        let has_custom = ctrl.app_state.has_custom_order();
+                        let can_undo = ctrl.app_state.has_reset_backup();
                         let theme_label = ctrl.app_state.theme_mode.label();
                         match hit {
                             HitTarget::Item(idx) => {
@@ -3450,14 +3454,26 @@ unsafe extern "system" fn wnd_proc(
                                     let is_vis = ctrl.desktop_visible_set.contains(&key);
                                     (it.item.clone(), is_desk, is_extra, is_vis)
                                 });
-                                (item_tup, theme_label, ctrl.app_state.clean_desktop, has_custom)
+                                (
+                                    item_tup,
+                                    theme_label,
+                                    ctrl.app_state.clean_desktop,
+                                    has_custom,
+                                    can_undo,
+                                )
                             }
-                            _ => (None, theme_label, ctrl.app_state.clean_desktop, has_custom),
+                            _ => (
+                                None,
+                                theme_label,
+                                ctrl.app_state.clean_desktop,
+                                has_custom,
+                                can_undo,
+                            ),
                         }
                     })
                 })
             });
-            if let Some((Some((item, is_desk, is_extra, is_vis)), _, _, _)) = info {
+            if let Some((Some((item, is_desk, is_extra, is_vis)), _, _, _, _)) = info {
                 ensure_not_topmost(hwnd);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -3522,7 +3538,7 @@ unsafe extern "system" fn wnd_proc(
                 if refocus {
                     force_foreground(hwnd);
                 }
-            } else if let Some((None, theme_label, clean, has_custom)) = info {
+            } else if let Some((None, theme_label, clean, has_custom, can_undo)) = info {
                 ensure_not_topmost(hwnd);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -3533,6 +3549,7 @@ unsafe extern "system" fn wnd_proc(
                     theme_label,
                     clean,
                     has_custom,
+                    can_undo,
                     false,
                 );
                 let picked_paths: Vec<PathBuf> = match res {
@@ -3569,6 +3586,15 @@ unsafe extern "system" fn wnd_proc(
                                     ctrl.sync_desktop_stage();
                                     ctrl.rebuild_layout();
                                     ctrl.invalidate();
+                                    refocus = ctrl.panel_visible;
+                                }
+                                DesktopBgMenuResult::UndoResetOrder => {
+                                    if ctrl.app_state.undo_reset_custom_order() {
+                                        let _ = ctrl.app_state.save(&ctrl.state_path);
+                                        ctrl.sync_desktop_stage();
+                                        ctrl.rebuild_layout();
+                                        ctrl.invalidate();
+                                    }
                                     refocus = ctrl.panel_visible;
                                 }
                                 DesktopBgMenuResult::ExecutedNative => {
@@ -3650,6 +3676,20 @@ unsafe extern "system" fn wnd_proc(
                                 ctrl.search_focused = true;
                                 ctrl.select_all = true;
                                 ctrl.caret_visible = true;
+                                ctrl.invalidate();
+                            }
+                            return None;
+                        }
+                        if ctrl_held
+                            && vk == b'Z' as u16
+                            && ctrl.preview_item.is_none()
+                            && ctrl.query.is_empty()
+                        {
+                            if ctrl.app_state.undo_reset_custom_order() {
+                                let _ = ctrl.app_state.save(&ctrl.state_path);
+                                ctrl.sync_desktop_stage();
+                                ctrl.rebuild_layout();
+                                ctrl.last_frame = Instant::now();
                                 ctrl.invalidate();
                             }
                             return None;

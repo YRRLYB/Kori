@@ -69,6 +69,16 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutOrderSnapshot {
+    pub column_overrides: HashMap<String, ColumnKind>,
+    pub custom_order: Vec<String>,
+    pub hero_paths: Vec<String>,
+    pub stage_origin: Option<(i32, i32)>,
+    pub stage_positions: HashMap<String, (i32, i32)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
@@ -93,6 +103,8 @@ pub struct AppState {
     pub stage_positions: HashMap<String, (i32, i32)>,
     #[serde(default)]
     pub extra_paths: Vec<String>,
+    #[serde(default)]
+    pub reset_backup: Option<LayoutOrderSnapshot>,
 }
 
 impl Default for AppState {
@@ -112,6 +124,7 @@ impl Default for AppState {
             stage_origin: None,
             stage_positions: HashMap::new(),
             extra_paths: Vec::new(),
+            reset_backup: None,
         }
     }
 }
@@ -228,12 +241,45 @@ impl AppState {
         }
     }
 
+    pub fn has_custom_order(&self) -> bool {
+        !self.custom_order.is_empty()
+            || !self.hero_paths.is_empty()
+            || !self.column_overrides.is_empty()
+            || self.stage_origin.is_some()
+            || !self.stage_positions.is_empty()
+    }
+
+    pub fn has_reset_backup(&self) -> bool {
+        self.reset_backup.is_some()
+    }
+
     pub fn reset_custom_order(&mut self) {
+        if self.has_custom_order() {
+            self.reset_backup = Some(LayoutOrderSnapshot {
+                column_overrides: self.column_overrides.clone(),
+                custom_order: self.custom_order.clone(),
+                hero_paths: self.hero_paths.clone(),
+                stage_origin: self.stage_origin,
+                stage_positions: self.stage_positions.clone(),
+            });
+        }
         self.custom_order.clear();
         self.hero_paths.clear();
         self.column_overrides.clear();
         self.stage_origin = None;
         self.stage_positions.clear();
+    }
+
+    pub fn undo_reset_custom_order(&mut self) -> bool {
+        let Some(snap) = self.reset_backup.take() else {
+            return false;
+        };
+        self.column_overrides = snap.column_overrides;
+        self.custom_order = snap.custom_order;
+        self.hero_paths = snap.hero_paths;
+        self.stage_origin = snap.stage_origin;
+        self.stage_positions = snap.stage_positions;
+        true
     }
 
     pub fn extra_path_set(&self) -> HashSet<String> {

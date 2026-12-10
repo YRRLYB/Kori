@@ -322,6 +322,61 @@ fn app_state_extra_paths_add_dedup_roundtrip_and_remove() {
 }
 
 #[test]
+fn app_state_reset_custom_order_supports_persistent_undo() {
+    let file = std::env::temp_dir().join("kori_core_test_undo_reset.json");
+    let _ = std::fs::remove_file(&file);
+
+    let mut state = AppState::default();
+    let p1 = PathBuf::from(r"C:\Users\Test\Desktop\Alpha.lnk");
+    let p2 = PathBuf::from(r"C:\Users\Test\Desktop\Beta.lnk");
+    state.custom_order = vec![
+        p2.to_string_lossy().to_ascii_lowercase(),
+        p1.to_string_lossy().to_ascii_lowercase(),
+    ];
+    state.set_hero_pinned(&p2, true);
+    state.set_column_override(&p1, ColumnKind::Games);
+    state.stage_origin = Some((48, 96));
+    state
+        .stage_positions
+        .insert(p1.to_string_lossy().to_ascii_lowercase(), (1, 2));
+
+    assert!(state.has_custom_order());
+    assert!(!state.has_reset_backup());
+
+    state.reset_custom_order();
+    assert!(!state.has_custom_order());
+    assert!(state.has_reset_backup());
+
+    // Undo survives save/load across restarts.
+    state.save(&file).expect("save reset backup");
+    let mut loaded = AppState::load(&file);
+    assert!(loaded.has_reset_backup());
+    assert!(loaded.undo_reset_custom_order());
+    assert!(!loaded.has_reset_backup());
+    assert!(loaded.has_custom_order());
+    assert_eq!(
+        loaded.custom_order_index(&p2.to_string_lossy().to_ascii_lowercase()),
+        Some(0)
+    );
+    assert!(loaded.is_hero_pinned(&p2.to_string_lossy().to_ascii_lowercase()));
+    assert_eq!(
+        loaded.column_override(&p1.to_string_lossy().to_ascii_lowercase()),
+        Some(ColumnKind::Games)
+    );
+    assert_eq!(loaded.stage_origin, Some((48, 96)));
+    assert_eq!(
+        loaded
+            .stage_positions
+            .get(&p1.to_string_lossy().to_ascii_lowercase())
+            .copied(),
+        Some((1, 2))
+    );
+    assert!(!loaded.undo_reset_custom_order());
+
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
 fn fast_index_supports_exact_pinyin_fuzzy_semantic_and_power_filters() {
     let inputs = vec![
         FastDocInput {
