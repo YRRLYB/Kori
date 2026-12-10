@@ -186,6 +186,7 @@ fn app_state_new_flags_default_true_on_legacy_json() {
     assert!(parsed.custom_order.is_empty());
     assert!(parsed.hero_paths.is_empty());
     assert!(parsed.stage_origin.is_none());
+    assert!(parsed.extra_paths.is_empty());
 }
 
 #[test]
@@ -287,6 +288,37 @@ fn app_state_remove_path_cleans_all_collections() {
             .copied(),
         Some((0, 0))
     );
+}
+
+#[test]
+fn app_state_extra_paths_add_dedup_roundtrip_and_remove() {
+    let file = std::env::temp_dir().join("kori_core_test_extra_paths.json");
+    let _ = std::fs::remove_file(&file);
+
+    let mut state = AppState::default();
+    let p1 = PathBuf::from(r"D:\Work\Notes\Quarterly.pdf");
+    let p1_case = PathBuf::from(r"d:\work\notes\quarterly.pdf");
+    let p2 = PathBuf::from(r"E:\Tools\MyProject");
+
+    assert!(state.add_extra_path(&p1));
+    assert!(!state.add_extra_path(&p1_case)); // case-insensitive dedup
+    assert!(state.add_extra_path(&p2));
+    assert_eq!(state.extra_paths.len(), 2);
+    assert!(state.is_extra_path(&p1_case.to_string_lossy()));
+
+    state.save(&file).expect("save extra paths");
+    let mut loaded = AppState::load(&file);
+    assert_eq!(loaded.extra_paths.len(), 2);
+    assert!(loaded.extra_path_set().contains(&p2.to_string_lossy().to_ascii_lowercase()));
+
+    assert!(loaded.remove_extra_path(&p1_case));
+    assert!(!loaded.is_extra_path(&p1.to_string_lossy()));
+    assert!(loaded.is_extra_path(&p2.to_string_lossy()));
+
+    loaded.remove_path(&p2);
+    assert!(loaded.extra_paths.is_empty());
+
+    let _ = std::fs::remove_file(&file);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use crate::wide_null;
+use crate::{wide_null, WM_APP_SEARCH_READY};
 use kori_core::{
     embed_document, embed_query, friendly_parent_path, hybrid_search_score_precomputed,
     pinyin_initials, DefaultRuleEngine, DesktopItem, FastDocInput, FastSearchIndex, RuleEngine,
@@ -9,10 +9,10 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDriveTypeW, GetLogicalDrives, ReadDirectoryChangesW, FILE_ACTION_ADDED,
     FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
@@ -24,6 +24,7 @@ use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const MAX_INDEXED_ENTRIES: usize = 150_000;
 const DRIVE_FIXED: u32 = 3;
@@ -77,6 +78,24 @@ pub struct PcSearchOutput {
 
 type ReuseMap = HashMap<String, (u64, u64, Vec128)>;
 
+struct AsyncSearchReq {
+    target_hwnd: isize,
+    gen: usize,
+    query: String,
+    filter: SearchFilter,
+    exclude_keys: HashSet<String>,
+    usage: UsageMemory,
+    now_unix: u64,
+    limit: usize,
+}
+
+#[derive(Default)]
+struct SearchWorkerState {
+    pending: Option<AsyncSearchReq>,
+    latest_gen: usize,
+    latest_result: Option<(usize, String, PcSearchOutput)>,
+}
+
 pub struct PcSearchIndex {
     store: Arc<RwLock<VectorStore>>,
     fast_store: Arc<RwLock<Option<FastStore>>>,
@@ -85,6 +104,7 @@ pub struct PcSearchIndex {
     ready: Arc<AtomicBool>,
     rebuilding: Arc<AtomicBool>,
     watch_handles: Arc<Mutex<Vec<isize>>>,
+    search_worker: Arc<(Mutex<SearchWorkerState>, Condvar)>,
 }
 
 impl PcSearchIndex {
@@ -99,6 +119,7 @@ impl PcSearchIndex {
         let ready = Arc::new(AtomicBool::new(false));
         let rebuilding = Arc::new(AtomicBool::new(false));
         let watch_handles = Arc::new(Mutex::new(Vec::new()));
+        let search_worker = Arc::new((Mutex::new(SearchWorkerState::default()), Condvar::new()));
 
         let s_clone = store.clone();
         let f_clone = fast_store.clone();
@@ -116,6 +137,12 @@ impl PcSearchIndex {
             .ok();
 
         start_drive_watchers(&store, &fast_store, &pending_upserts, &stop, &watch_handles);
+        start_async_search_worker(
+            store.clone(),
+            fast_store.clone(),
+            stop.clone(),
+            search_worker.clone(),
+        );
 
         Self {
             store,
@@ -125,6 +152,55 @@ impl PcSearchIndex {
             ready,
             rebuilding,
             watch_handles,
+            search_worker,
+        }
+    }
+
+    /// Queue a non-blocking full-PC search on the dedicated background worker thread.
+    /// Rapid keystrokes are automatically debounced (28 ms) and stale generations skipped.
+    /// When ready, posts `WM_APP_SEARCH_READY` with `WPARAM(gen)` to `target_hwnd` (if non-zero).
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_search_async(
+        &self,
+        target_hwnd: isize,
+        gen: usize,
+        query: String,
+        filter: SearchFilter,
+        exclude_keys: HashSet<String>,
+        usage: UsageMemory,
+        now_unix: u64,
+        limit: usize,
+    ) {
+        let (lock, cvar) = &*self.search_worker;
+        if let Ok(mut st) = lock.lock() {
+            st.latest_gen = gen;
+            st.pending = Some(AsyncSearchReq {
+                target_hwnd,
+                gen,
+                query,
+                filter,
+                exclude_keys,
+                usage,
+                now_unix,
+                limit,
+            });
+            cvar.notify_one();
+        }
+    }
+
+    /// Retrieve the completed async search output if its generation matches `gen`.
+    pub fn take_async_result(&self, gen: usize) -> Option<(String, PcSearchOutput)> {
+        let (lock, _) = &*self.search_worker;
+        let mut st = lock.lock().ok()?;
+        let matches = st
+            .latest_result
+            .as_ref()
+            .map(|(g, _, _)| *g == gen)
+            .unwrap_or(false);
+        if matches {
+            st.latest_result.take().map(|(_, q, out)| (q, out))
+        } else {
+            None
         }
     }
 
@@ -202,92 +278,16 @@ impl PcSearchIndex {
         now_unix: u64,
         limit: usize,
     ) -> PcSearchOutput {
-        let q = query.trim();
-        if q.is_empty() || limit == 0 {
-            return PcSearchOutput::default();
-        }
-        if let Ok(guard) = self.fast_store.read() {
-            if let Some(fs) = guard.as_ref() {
-                let engine = DefaultRuleEngine;
-                let request_limit = (limit + exclude_keys.len() + fs.removed_keys.len() + 12).min(128);
-                let report = fs.fast.search_smart(
-                    q,
-                    filter,
-                    true,
-                    true,
-                    usage,
-                    now_unix,
-                    request_limit,
-                );
-                let mut hits = Vec::with_capacity(limit);
-                for h in report.hits {
-                    let Some(doc) = fs.fast.doc(h.doc_id) else {
-                        continue;
-                    };
-                    let key_lower = doc.path_lower.clone();
-                    if fs.active_ids.get(&key_lower).copied() != Some(h.doc_id)
-                        || fs.removed_keys.contains(&key_lower)
-                        || exclude_keys.contains(&key_lower)
-                        || !doc.path.exists()
-                    {
-                        continue;
-                    }
-                    let item = DesktopItem {
-                        id: key_lower,
-                        name: doc.name.clone(),
-                        path: doc.path.clone(),
-                        ext: doc.ext.clone(),
-                        category: engine.categorize(&doc.ext, doc.is_dir),
-                        size_bytes: doc.size_bytes,
-                        modified_unix: doc.modified_unix,
-                        is_dir: doc.is_dir,
-                        is_public: false,
-                        pinned: false,
-                    };
-                    hits.push(PcSearchHit {
-                        item,
-                        score: h.score,
-                        recommended_tag: h.reason_tag,
-                        alt_count: h.alt_count,
-                        sub_hint: friendly_parent_path(&doc.path),
-                        is_best: h.is_recommended,
-                    });
-                    if hits.len() >= limit {
-                        break;
-                    }
-                }
-                return PcSearchOutput {
-                    hits,
-                    elapsed_us: report.elapsed_us,
-                    pruned_pct: report.pruned_pct.round().clamp(0.0, 100.0) as u8,
-                    total_docs: report.total_docs,
-                    scanned_docs: report.candidates_evaluated,
-                };
-            }
-        }
-
-        // Cold-start fallback while initial crawl is still populating VectorStore.
-        let t0 = std::time::Instant::now();
-        let fallback_items = self.search(q, exclude_keys, limit);
-        let hits = fallback_items
-            .into_iter()
-            .enumerate()
-            .map(|(i, item)| PcSearchHit {
-                sub_hint: friendly_parent_path(&item.path),
-                score: 1000_i32.saturating_sub(i as i32 * 40),
-                recommended_tag: if i == 0 { "最佳匹配" } else { "" },
-                alt_count: 0,
-                is_best: i == 0,
-                item,
-            })
-            .collect();
-        PcSearchOutput {
-            hits,
-            elapsed_us: t0.elapsed().as_micros() as u64,
-            pruned_pct: 0,
-            total_docs: self.indexed_count(),
-            scanned_docs: self.indexed_count(),
-        }
+        search_smart_inner(
+            &self.store,
+            &self.fast_store,
+            query,
+            filter,
+            exclude_keys,
+            usage,
+            now_unix,
+            limit,
+        )
     }
 
     /// Performs real-time hybrid lexical + 128-dim pre-computed cosine vector search.
@@ -297,85 +297,15 @@ impl PcSearchIndex {
         exclude_keys: &HashSet<String>,
         limit: usize,
     ) -> Vec<DesktopItem> {
-        let q = query.trim();
-        if q.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let Ok(guard) = self.store.read() else {
-            return Vec::new();
-        };
-
-        let q_vec = embed_query(q);
-        let q_lower = q.to_ascii_lowercase();
-        let engine = DefaultRuleEngine;
-        let len = guard.entries.len().min(guard.vectors.len());
-        let mut hits: Vec<(i32, usize)> = Vec::new();
-
-        for idx in 0..len {
-            let entry = &guard.entries[idx];
-            if exclude_keys.contains(&entry.path_key) {
-                continue;
-            }
-            if let Some(mut score) = hybrid_search_score_precomputed(
-                &entry.name_lower,
-                &entry.ext_lower,
-                &entry.pinyin,
-                &guard.vectors[idx],
-                &q_lower,
-                &q_vec,
-            ) {
-                if entry.ext.eq_ignore_ascii_case("lnk") {
-                    score += 65;
-                } else if entry.ext.eq_ignore_ascii_case("exe") {
-                    score += 35;
-                }
-                if !entry.is_dir {
-                    score += 10;
-                }
-                hits.push((score, idx));
-            }
-        }
-
-        let cmp_hit = |a: &(i32, usize), b: &(i32, usize)| {
-            let ea = &guard.entries[a.1];
-            let eb = &guard.entries[b.1];
-            b.0.cmp(&a.0)
-                .then_with(|| eb.modified_unix.cmp(&ea.modified_unix))
-                .then_with(|| ea.name.len().cmp(&eb.name.len()))
-        };
-
-        if hits.len() > limit {
-            hits.select_nth_unstable_by(limit - 1, cmp_hit);
-            hits.truncate(limit);
-        }
-        hits.sort_unstable_by(cmp_hit);
-
-        hits.into_iter()
-            .filter_map(|(_, idx)| {
-                let e = &guard.entries[idx];
-                if !e.path.exists() {
-                    return None;
-                }
-                Some(DesktopItem {
-                    id: e.path_key.clone(),
-                    name: e.name.clone(),
-                    path: e.path.clone(),
-                    ext: e.ext.clone(),
-                    category: engine.categorize(&e.ext, e.is_dir),
-                    size_bytes: e.size_bytes,
-                    modified_unix: e.modified_unix,
-                    is_dir: e.is_dir,
-                    is_public: false,
-                    pinned: false,
-                })
-            })
-            .collect()
+        search_vector_store(&self.store, query, exclude_keys, limit)
     }
 }
 
 impl Drop for PcSearchIndex {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let (_, cvar) = &*self.search_worker;
+        cvar.notify_all();
         if let Ok(mut handles) = self.watch_handles.lock() {
             for h in handles.drain(..) {
                 if h != 0 {
@@ -386,6 +316,269 @@ impl Drop for PcSearchIndex {
             }
         }
     }
+}
+
+fn start_async_search_worker(
+    store: Arc<RwLock<VectorStore>>,
+    fast_store: Arc<RwLock<Option<FastStore>>>,
+    stop: Arc<AtomicBool>,
+    worker: Arc<(Mutex<SearchWorkerState>, Condvar)>,
+) {
+    std::thread::Builder::new()
+        .name("kori-pc-search-worker".into())
+        .spawn(move || {
+            let (lock, cvar) = &*worker;
+            loop {
+                let req = {
+                    let Ok(mut st) = lock.lock() else {
+                        return;
+                    };
+                    while st.pending.is_none() && !stop.load(Ordering::Relaxed) {
+                        let Ok(next) = cvar.wait(st) else {
+                            return;
+                        };
+                        st = next;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // Short 28 ms debounce so rapid typing coalesces cleanly into one search.
+                    let (mut st, _) = match cvar.wait_timeout(st, Duration::from_millis(28)) {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    st.pending.take()
+                };
+
+                let Some(req) = req else {
+                    continue;
+                };
+
+                // Skip immediately if a newer generation already superseded this request.
+                if let Ok(st) = lock.lock() {
+                    if st.latest_gen != req.gen {
+                        continue;
+                    }
+                }
+
+                let output = search_smart_inner(
+                    &store,
+                    &fast_store,
+                    &req.query,
+                    req.filter,
+                    &req.exclude_keys,
+                    Some(&req.usage),
+                    req.now_unix,
+                    req.limit,
+                );
+
+                let should_notify = {
+                    let Ok(mut st) = lock.lock() else {
+                        return;
+                    };
+                    if st.latest_gen == req.gen {
+                        st.latest_result = Some((req.gen, req.query.clone(), output));
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if should_notify && req.target_hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(req.target_hwnd as _),
+                            WM_APP_SEARCH_READY,
+                            WPARAM(req.gen),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_smart_inner(
+    store: &Arc<RwLock<VectorStore>>,
+    fast_store: &Arc<RwLock<Option<FastStore>>>,
+    query: &str,
+    filter: SearchFilter,
+    exclude_keys: &HashSet<String>,
+    usage: Option<&UsageMemory>,
+    now_unix: u64,
+    limit: usize,
+) -> PcSearchOutput {
+    let q = query.trim();
+    if q.is_empty() || limit == 0 {
+        return PcSearchOutput::default();
+    }
+    if let Ok(guard) = fast_store.read() {
+        if let Some(fs) = guard.as_ref() {
+            let engine = DefaultRuleEngine;
+            let request_limit = (limit + exclude_keys.len().min(32) + 16).min(96);
+            // Skip 128-dim semantic vector scoring on single ASCII characters to keep typing instant.
+            let use_semantic = !(q.chars().count() == 1 && q.is_ascii());
+            let report = fs.fast.search_smart(
+                q,
+                filter,
+                use_semantic,
+                true,
+                usage,
+                now_unix,
+                request_limit,
+            );
+            let mut hits = Vec::with_capacity(limit);
+            for h in report.hits {
+                let Some(doc) = fs.fast.doc(h.doc_id) else {
+                    continue;
+                };
+                let key_lower = doc.path_lower.clone();
+                if fs.active_ids.get(&key_lower).copied() != Some(h.doc_id)
+                    || fs.removed_keys.contains(&key_lower)
+                    || exclude_keys.contains(&key_lower)
+                {
+                    continue;
+                }
+                let item = DesktopItem {
+                    id: key_lower,
+                    name: doc.name.clone(),
+                    path: doc.path.clone(),
+                    ext: doc.ext.clone(),
+                    category: engine.categorize(&doc.ext, doc.is_dir),
+                    size_bytes: doc.size_bytes,
+                    modified_unix: doc.modified_unix,
+                    is_dir: doc.is_dir,
+                    is_public: false,
+                    pinned: false,
+                };
+                hits.push(PcSearchHit {
+                    item,
+                    score: h.score,
+                    recommended_tag: h.reason_tag,
+                    alt_count: h.alt_count,
+                    sub_hint: friendly_parent_path(&doc.path),
+                    is_best: h.is_recommended,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            return PcSearchOutput {
+                hits,
+                elapsed_us: report.elapsed_us,
+                pruned_pct: report.pruned_pct.round().clamp(0.0, 100.0) as u8,
+                total_docs: report.total_docs,
+                scanned_docs: report.candidates_evaluated,
+            };
+        }
+    }
+
+    // Cold-start fallback while initial crawl is still populating VectorStore.
+    let t0 = std::time::Instant::now();
+    let fallback_items = search_vector_store(store, q, exclude_keys, limit);
+    let hits = fallback_items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| PcSearchHit {
+            sub_hint: friendly_parent_path(&item.path),
+            score: 1000_i32.saturating_sub(i as i32 * 40),
+            recommended_tag: if i == 0 { "最佳匹配" } else { "" },
+            alt_count: 0,
+            is_best: i == 0,
+            item,
+        })
+        .collect();
+    let total = store.read().map(|v| v.entries.len()).unwrap_or(0);
+    PcSearchOutput {
+        hits,
+        elapsed_us: t0.elapsed().as_micros() as u64,
+        pruned_pct: 0,
+        total_docs: total,
+        scanned_docs: total,
+    }
+}
+
+fn search_vector_store(
+    store: &Arc<RwLock<VectorStore>>,
+    query: &str,
+    exclude_keys: &HashSet<String>,
+    limit: usize,
+) -> Vec<DesktopItem> {
+    let q = query.trim();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let Ok(guard) = store.read() else {
+        return Vec::new();
+    };
+
+    let q_vec = embed_query(q);
+    let q_lower = q.to_ascii_lowercase();
+    let engine = DefaultRuleEngine;
+    let len = guard.entries.len().min(guard.vectors.len());
+    let mut hits: Vec<(i32, usize)> = Vec::new();
+
+    for idx in 0..len {
+        let entry = &guard.entries[idx];
+        if exclude_keys.contains(&entry.path_key) {
+            continue;
+        }
+        if let Some(mut score) = hybrid_search_score_precomputed(
+            &entry.name_lower,
+            &entry.ext_lower,
+            &entry.pinyin,
+            &guard.vectors[idx],
+            &q_lower,
+            &q_vec,
+        ) {
+            if entry.ext.eq_ignore_ascii_case("lnk") {
+                score += 65;
+            } else if entry.ext.eq_ignore_ascii_case("exe") {
+                score += 35;
+            }
+            if !entry.is_dir {
+                score += 10;
+            }
+            hits.push((score, idx));
+        }
+    }
+
+    let cmp_hit = |a: &(i32, usize), b: &(i32, usize)| {
+        let ea = &guard.entries[a.1];
+        let eb = &guard.entries[b.1];
+        b.0.cmp(&a.0)
+            .then_with(|| eb.modified_unix.cmp(&ea.modified_unix))
+            .then_with(|| ea.name.len().cmp(&eb.name.len()))
+    };
+
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit - 1, cmp_hit);
+        hits.truncate(limit);
+    }
+    hits.sort_unstable_by(cmp_hit);
+
+    hits.into_iter()
+        .map(|(_, idx)| {
+            let e = &guard.entries[idx];
+            DesktopItem {
+                id: e.path_key.clone(),
+                name: e.name.clone(),
+                path: e.path.clone(),
+                ext: e.ext.clone(),
+                category: engine.categorize(&e.ext, e.is_dir),
+                size_bytes: e.size_bytes,
+                modified_unix: e.modified_unix,
+                is_dir: e.is_dir,
+                is_public: false,
+                pinned: false,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1554,5 +1747,51 @@ mod tests {
                 "startup root sweep should index F:\\321123trool"
             );
         }
+    }
+
+    #[test]
+    fn async_search_worker_coalesces_and_delivers_latest_generation() {
+        let idx = PcSearchIndex::start();
+        for _ in 0..300 {
+            if idx.is_scan_done() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(idx.is_scan_done(), "PcSearchIndex initial load did not finish");
+
+        // Fire two rapid requests; generation 2 should supersede generation 1.
+        idx.request_search_async(
+            0,
+            1,
+            "a".to_string(),
+            SearchFilter::All,
+            HashSet::new(),
+            UsageMemory::default(),
+            0,
+            10,
+        );
+        idx.request_search_async(
+            0,
+            2,
+            "windows".to_string(),
+            SearchFilter::All,
+            HashSet::new(),
+            UsageMemory::default(),
+            0,
+            10,
+        );
+
+        let mut got = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(20));
+            if let Some(res) = idx.take_async_result(2) {
+                got = Some(res);
+                break;
+            }
+        }
+        let (q, _out) = got.expect("async search worker should deliver generation 2 result");
+        assert_eq!(q, "windows");
+        assert!(idx.take_async_result(1).is_none());
     }
 }

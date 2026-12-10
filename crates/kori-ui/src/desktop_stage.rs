@@ -1073,7 +1073,16 @@ unsafe extern "system" fn stage_wnd_proc(
             if let Some((item, main_hwnd)) = info {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                let res = show_native_context_menu(hwnd, &item.path, pt.x, pt.y, item.pinned, true, true);
+                let res = show_native_context_menu(
+                    hwnd,
+                    &item.path,
+                    pt.x,
+                    pt.y,
+                    item.pinned,
+                    true,
+                    false,
+                    true,
+                );
                 match res {
                     ContextMenuResult::ToggleDesktopVisible => {
                         let boxed = Box::into_raw(Box::new((true, item.path)));
@@ -1095,7 +1104,9 @@ unsafe extern "system" fn stage_wnd_proc(
                     ContextMenuResult::ExecutedNative => {
                         let _ = PostMessageW(main_hwnd, WM_APP_STAGE_SYNC, WPARAM(1), LPARAM(0));
                     }
-                    ContextMenuResult::None => {}
+                    ContextMenuResult::AddToKori
+                    | ContextMenuResult::RemoveFromKori
+                    | ContextMenuResult::None => {}
                 }
             }
             LRESULT(0)

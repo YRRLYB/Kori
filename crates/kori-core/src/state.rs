@@ -91,6 +91,8 @@ pub struct AppState {
     pub stage_origin: Option<(i32, i32)>,
     #[serde(default)]
     pub stage_positions: HashMap<String, (i32, i32)>,
+    #[serde(default)]
+    pub extra_paths: Vec<String>,
 }
 
 impl Default for AppState {
@@ -109,6 +111,7 @@ impl Default for AppState {
             hero_paths: Vec::new(),
             stage_origin: None,
             stage_positions: HashMap::new(),
+            extra_paths: Vec::new(),
         }
     }
 }
@@ -233,6 +236,38 @@ impl AppState {
         self.stage_positions.clear();
     }
 
+    pub fn extra_path_set(&self) -> HashSet<String> {
+        self.extra_paths
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect()
+    }
+
+    pub fn is_extra_path(&self, path_key: &str) -> bool {
+        self.extra_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(path_key))
+    }
+
+    pub fn add_extra_path(&mut self, path: &Path) -> bool {
+        let raw = path.to_string_lossy().to_string();
+        if raw.trim().is_empty() {
+            return false;
+        }
+        if self.extra_paths.iter().any(|p| p.eq_ignore_ascii_case(&raw)) {
+            return false;
+        }
+        self.extra_paths.push(raw);
+        true
+    }
+
+    pub fn remove_extra_path(&mut self, path: &Path) -> bool {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        let before = self.extra_paths.len();
+        self.extra_paths.retain(|p| !p.eq_ignore_ascii_case(&key));
+        self.extra_paths.len() != before
+    }
+
     pub fn remove_path(&mut self, path: &Path) {
         let key = path.to_string_lossy().to_ascii_lowercase();
         self.pinned_paths.retain(|p| !p.eq_ignore_ascii_case(&key));
@@ -240,6 +275,7 @@ impl AppState {
             .retain(|p| !p.eq_ignore_ascii_case(&key));
         self.custom_order.retain(|p| !p.eq_ignore_ascii_case(&key));
         self.hero_paths.retain(|p| !p.eq_ignore_ascii_case(&key));
+        self.extra_paths.retain(|p| !p.eq_ignore_ascii_case(&key));
         self.column_overrides.remove(&key);
         self.stage_positions.remove(&key);
     }

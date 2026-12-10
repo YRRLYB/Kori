@@ -14,18 +14,19 @@ use kori_core::{
     RuleEngine, SearchFilter, Theme, ThemeMode, UsageMemory,
 };
 use kori_shell::actions::{
-    move_to_recycle_bin, open_item, reveal_in_explorer, show_native_context_menu,
-    start_file_drag, ContextMenuResult,
+    move_to_recycle_bin, open_item, pick_external_files, pick_external_folder, reveal_in_explorer,
+    show_native_context_menu, show_native_desktop_background_menu, start_file_drag,
+    ContextMenuResult, DesktopBgMenuResult,
 };
 use kori_shell::autostart::{ensure_autostart_enforced, is_autostart_enabled, set_autostart_enabled};
-use kori_shell::desktop::{now_unix, scan_desktop, DesktopWatcher};
+use kori_shell::desktop::{item_from_path, now_unix, scan_desktop, DesktopWatcher};
 use kori_shell::desktop_icons::DesktopIconGuard;
 use kori_shell::hooks::{
     is_game_or_fullscreen_foreground, DesktopDoubleClickHook, HotCornerWatcher,
 };
 use kori_shell::icons::IconLoader;
 use kori_shell::metrics::trim_working_set;
-use kori_shell::pc_search::PcSearchIndex;
+use kori_shell::pc_search::{PcSearchHit, PcSearchIndex};
 use kori_shell::tray::{
     show_tray_menu, TrayIcon, TRAY_CMD_AUTOSTART, TRAY_CMD_AUTO_MINIMIZE, TRAY_CMD_CLEAN_DESKTOP,
     TRAY_CMD_EXIT, TRAY_CMD_GAME_MODE, TRAY_CMD_HOTCORNER, TRAY_CMD_REFRESH, TRAY_CMD_REINDEX,
@@ -39,15 +40,15 @@ use kori_shell::window_manager::{
 };
 use kori_shell::{
     WM_APP_DESKTOP_CHANGED, WM_APP_GAME_HIDE, WM_APP_HOTCORNER, WM_APP_ICON_READY,
-    WM_APP_LAUNCH_READY, WM_APP_PREVIEW_READY, WM_APP_STAGE_SYNC, WM_APP_TOGGLE_PANEL,
-    WM_APP_TRAY_EVENT,
+    WM_APP_LAUNCH_READY, WM_APP_PREVIEW_READY, WM_APP_SEARCH_READY, WM_APP_STAGE_SYNC,
+    WM_APP_TOGGLE_PANEL, WM_APP_TRAY_EVENT,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
@@ -61,16 +62,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClassNameW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer, LoadCursorW,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    CS_DBLCLKS, HMENU, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IDC_SIZEALL, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, MSG, PM_NOREMOVE, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
     WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -87,9 +88,23 @@ const PREWARM_DELAY_MS: u32 = 850;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
-fn wide_null(s: &str) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+fn load_all_items(app_state: &AppState) -> (Vec<DesktopItem>, HashSet<String>, HashSet<String>) {
+    let pinned = app_state.pinned_set();
+    let mut items = scan_desktop(&pinned);
+    let desktop_path_set: HashSet<String> = items.iter().map(|i| i.path_key()).collect();
+    let mut extra_path_set = HashSet::new();
+
+    for raw in &app_state.extra_paths {
+        let key = raw.to_ascii_lowercase();
+        if desktop_path_set.contains(&key) || extra_path_set.contains(&key) {
+            continue;
+        }
+        if let Some(item) = item_from_path(Path::new(raw), &pinned) {
+            extra_path_set.insert(item.path_key());
+            items.push(item);
+        }
+    }
+    (items, desktop_path_set, extra_path_set)
 }
 
 enum WindowOp {
@@ -242,8 +257,15 @@ fn execute_launch_with_handoff(
     allow_external_foreground();
     if reveal {
         reveal_in_explorer(path);
-    } else {
-        let _ = open_item(path);
+    } else if open_item(path).is_err() && !path.exists() {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        CTRL.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(ctrl) = guard.as_mut() {
+                    ctrl.pc_index.remove_path(&key);
+                }
+            }
+        });
     }
     wait_for_launched_window(hwnd.0 as isize, stage_hwnd, before, launch_gen);
 }
@@ -303,6 +325,8 @@ struct Controller {
     launch_gen: usize,
     d2d: Option<D2dContext>,
     items: Vec<DesktopItem>,
+    desktop_path_set: HashSet<String>,
+    extra_path_set: HashSet<String>,
     desktop_index: FastSearchIndex,
     usage_path: PathBuf,
     usage: UsageMemory,
@@ -313,6 +337,13 @@ struct Controller {
     select_all: bool,
     search_elapsed_us: u64,
     search_pruned_pct: u8,
+    search_gen: usize,
+    last_dispatched_search: (String, FloatFilter),
+    async_pc_query: String,
+    async_pc_filter: FloatFilter,
+    async_pc_hits: Vec<PcSearchHit>,
+    async_pc_elapsed_us: u64,
+    async_pc_pruned_pct: u8,
     layout: UiLayout,
     search_w_spring: Spring,
     entrance_spring: Spring,
@@ -427,6 +458,8 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
+        DragAcceptFiles(hwnd, true);
+
         let registered = RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32)
             .is_ok();
         if !registered {
@@ -438,8 +471,7 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
             );
         }
 
-        let pinned = app_state.pinned_set();
-        let items = scan_desktop(&pinned);
+        let (items, desktop_path_set, extra_path_set) = load_all_items(&app_state);
         let icon_loader = IconLoader::start(hwnd.0 as isize);
 
         let stage_paths: Vec<PathBuf> = items
@@ -488,6 +520,8 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
             launch_gen: 0,
             d2d,
             items,
+            desktop_path_set,
+            extra_path_set,
             desktop_index: FastSearchIndex::build(Vec::new()),
             usage_path,
             usage,
@@ -498,6 +532,13 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
             select_all: false,
             search_elapsed_us: 0,
             search_pruned_pct: 0,
+            search_gen: 0,
+            last_dispatched_search: (String::new(), FloatFilter::All),
+            async_pc_query: String::new(),
+            async_pc_filter: FloatFilter::All,
+            async_pc_hits: Vec::new(),
+            async_pc_elapsed_us: 0,
+            async_pc_pruned_pct: 0,
             layout: compute_layout(dip_w, dip_h, 420.0, false, &[], &[], false, None, false),
             search_w_spring: Spring::new_px(420.0, 1.0, 0.28),
             entrance_spring: Spring::new(if start_hidden { 0.0 } else { 1.0 }, 1.0, 0.28),
@@ -961,6 +1002,10 @@ impl Controller {
     }
 
     fn rebuild_layout(&mut self) {
+        self.rebuild_layout_inner(true);
+    }
+
+    fn rebuild_layout_inner(&mut self, allow_async_dispatch: bool) {
         let old_items = std::mem::take(&mut self.layout.items);
         let now = now_unix();
         let trimmed = self.query.trim().to_string();
@@ -991,6 +1036,12 @@ impl Controller {
         if !is_searching {
             self.search_elapsed_us = 0;
             self.search_pruned_pct = 0;
+            self.search_gen = self.search_gen.wrapping_add(1);
+            self.last_dispatched_search = (String::new(), self.filter);
+            self.async_pc_query.clear();
+            self.async_pc_hits.clear();
+            self.async_pc_elapsed_us = 0;
+            self.async_pc_pruned_pct = 0;
             if self.filter == FloatFilter::All && !self.app_state.hero_paths.is_empty() {
                 let mut picked = Vec::new();
                 for hk in &self.app_state.hero_paths {
@@ -1051,47 +1102,75 @@ impl Controller {
                 .iter()
                 .map(|it| (it.path_key(), it.clone()))
                 .collect();
+            let use_semantic = !(trimmed.chars().count() == 1 && trimmed.is_ascii());
             let desk_report = self.desktop_index.search_smart(
                 &trimmed,
                 sf,
-                true,
+                use_semantic,
                 true,
                 Some(&self.usage),
                 now,
                 24,
             );
             let desktop_keys: HashSet<String> = self.items.iter().map(|i| i.path_key()).collect();
-            let pc_out = self.pc_index.search_smart(
-                &trimmed,
-                sf,
-                &desktop_keys,
-                Some(&self.usage),
-                now,
-                32,
-            );
-            self.search_elapsed_us = desk_report.elapsed_us.saturating_add(pc_out.elapsed_us);
-            self.search_pruned_pct = pc_out
-                .pruned_pct
-                .max(desk_report.pruned_pct.round().clamp(0.0, 100.0) as u8);
+            if allow_async_dispatch
+                && (self.last_dispatched_search.0 != trimmed
+                    || self.last_dispatched_search.1 != self.filter)
+            {
+                self.search_gen = self.search_gen.wrapping_add(1).max(1);
+                self.last_dispatched_search = (trimmed.clone(), self.filter);
+                self.pc_index.request_search_async(
+                    self.hwnd.0 as isize,
+                    self.search_gen,
+                    trimmed.clone(),
+                    sf,
+                    desktop_keys.clone(),
+                    self.usage.clone(),
+                    now,
+                    32,
+                );
+            }
 
-            if !pc_out.hits.is_empty() {
-                if let Some(loader) = &self.icon_loader {
-                    let missing: Vec<PathBuf> = pc_out
-                        .hits
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            let cached_pc_hits: Vec<PcSearchHit> = if self.async_pc_filter == self.filter {
+                if self.async_pc_query.eq_ignore_ascii_case(&trimmed) {
+                    self.async_pc_hits
+                        .iter()
+                        .filter(|h| !desktop_keys.contains(&h.item.path_key()))
+                        .cloned()
+                        .collect()
+                } else if !self.async_pc_query.is_empty()
+                    && trimmed_lower.starts_with(&self.async_pc_query.to_ascii_lowercase())
+                {
+                    // Keep matching cached hits visible during the 28 ms debounce so the list never flashes empty.
+                    self.async_pc_hits
                         .iter()
                         .filter(|h| {
-                            self.d2d
-                                .as_ref()
-                                .map(|d| !d.icons.contains_key(&h.item.path_key()))
-                                .unwrap_or(true)
+                            !desktop_keys.contains(&h.item.path_key())
+                                && h.item.name.to_ascii_lowercase().contains(&trimmed_lower)
                         })
-                        .map(|h| h.item.path.clone())
-                        .collect();
-                    if !missing.is_empty() {
-                        loader.request_icons(&missing, 128);
-                    }
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
                 }
-            }
+            } else {
+                Vec::new()
+            };
+
+            let pc_ready_for_query = self.async_pc_filter == self.filter
+                && self.async_pc_query.eq_ignore_ascii_case(&trimmed);
+            self.search_elapsed_us = if pc_ready_for_query {
+                desk_report.elapsed_us.saturating_add(self.async_pc_elapsed_us)
+            } else {
+                desk_report.elapsed_us
+            };
+            self.search_pruned_pct = if pc_ready_for_query {
+                self.async_pc_pruned_pct
+                    .max(desk_report.pruned_pct.round().clamp(0.0, 100.0) as u8)
+            } else {
+                desk_report.pruned_pct.round().clamp(0.0, 100.0) as u8
+            };
 
             struct MergedHit {
                 score: i32,
@@ -1110,7 +1189,14 @@ impl Controller {
                 let pin_bonus = if it.pinned { 35 } else { 0 };
                 let score = h.score + 45 + pin_bonus;
                 let parent_hint = friendly_parent_path(&doc.path);
-                let sub_hint = if parent_hint.is_empty()
+                let is_extra = self.extra_path_set.contains(&doc.path_lower);
+                let sub_hint = if is_extra {
+                    if parent_hint.is_empty() || parent_hint == "根目录" {
+                        "Kori 收藏".to_string()
+                    } else {
+                        format!("Kori 收藏 · {parent_hint}")
+                    }
+                } else if parent_hint.is_empty()
                     || parent_hint == "根目录"
                     || parent_hint == "桌面"
                 {
@@ -1154,7 +1240,7 @@ impl Controller {
                 }
             }
 
-            for h in pc_out.hits {
+            for h in cached_pc_hits {
                 let norm = h.item.name.trim().to_ascii_lowercase();
                 if let Some(&existing_idx) = by_name.get(&norm) {
                     let prev = &mut merged[existing_idx];
@@ -1433,8 +1519,10 @@ impl Controller {
     }
 
     fn reload_desktop(&mut self) {
-        let pinned = self.app_state.pinned_set();
-        self.items = scan_desktop(&pinned);
+        let (items, desktop_path_set, extra_path_set) = load_all_items(&self.app_state);
+        self.items = items;
+        self.desktop_path_set = desktop_path_set;
+        self.extra_path_set = extra_path_set;
         self.rebuild_desktop_index();
         if let Some(loader) = &self.icon_loader {
             let missing: Vec<PathBuf> = self
@@ -1458,6 +1546,26 @@ impl Controller {
         self.invalidate();
     }
 
+    fn collect_external_paths(&mut self, paths: &[PathBuf]) {
+        let mut added = false;
+        for p in paths {
+            if !p.exists() {
+                continue;
+            }
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if self.desktop_path_set.contains(&key) {
+                continue;
+            }
+            if self.app_state.add_extra_path(p) {
+                added = true;
+            }
+        }
+        if added {
+            let _ = self.app_state.save(&self.state_path);
+            self.reload_desktop();
+        }
+    }
+
     fn reset_search_state(&mut self) {
         let (dw, _, _, _) = self.client_dip_size();
         let s = (dw / 2560.0).clamp(0.66, 1.0);
@@ -1465,6 +1573,12 @@ impl Controller {
         self.select_all = false;
         self.search_elapsed_us = 0;
         self.search_pruned_pct = 0;
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.last_dispatched_search = (String::new(), self.filter);
+        self.async_pc_query.clear();
+        self.async_pc_hits.clear();
+        self.async_pc_elapsed_us = 0;
+        self.async_pc_pruned_pct = 0;
         self.selected_item = None;
         self.explicit_selection = false;
         self.last_item_click = None;
@@ -2594,6 +2708,87 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_SEARCH_READY => {
+            let gen = wparam.0;
+            CTRL.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        if gen == ctrl.search_gen && !ctrl.query.trim().is_empty() {
+                            if let Some((q, pc_out)) = ctrl.pc_index.take_async_result(gen) {
+                                if !pc_out.hits.is_empty() {
+                                    if let Some(loader) = &ctrl.icon_loader {
+                                        let missing: Vec<PathBuf> = pc_out
+                                            .hits
+                                            .iter()
+                                            .filter(|h| {
+                                                ctrl.d2d
+                                                    .as_ref()
+                                                    .map(|d| !d.icons.contains_key(&h.item.path_key()))
+                                                    .unwrap_or(true)
+                                            })
+                                            .map(|h| h.item.path.clone())
+                                            .collect();
+                                        if !missing.is_empty() {
+                                            loader.request_icons(&missing, 128);
+                                        }
+                                    }
+                                }
+                                ctrl.async_pc_query = q;
+                                ctrl.async_pc_filter = ctrl.filter;
+                                ctrl.async_pc_hits = pc_out.hits;
+                                ctrl.async_pc_elapsed_us = pc_out.elapsed_us;
+                                ctrl.async_pc_pruned_pct = pc_out.pruned_pct;
+                                ctrl.rebuild_layout_inner(false);
+                                if !ctrl.explicit_selection {
+                                    ctrl.selected_item = if ctrl.layout.items.is_empty() {
+                                        None
+                                    } else {
+                                        Some(0)
+                                    };
+                                } else if let Some(sel) = ctrl.selected_item {
+                                    if sel >= ctrl.layout.items.len() {
+                                        ctrl.selected_item =
+                                            (!ctrl.layout.items.is_empty()).then_some(0);
+                                    }
+                                }
+                                ctrl.last_frame = Instant::now();
+                                if ctrl.panel_visible {
+                                    ctrl.invalidate();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as _);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let mut dropped = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if written > 0 {
+                        let s = String::from_utf16_lossy(&buf[..written as usize]);
+                        dropped.push(PathBuf::from(s));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !dropped.is_empty() {
+                CTRL.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ctrl) = guard.as_mut() {
+                            ctrl.collect_external_paths(&dropped);
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_APP_TRAY_EVENT => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             const WM_LBUTTONUP_EV: u32 = 0x0202;
@@ -3159,37 +3354,30 @@ unsafe extern "system" fn wnd_proc(
                         let (x, y) = ctrl.dip_from_lparam(lparam);
                         let hit = hit_test(&ctrl.layout, x, y);
                         ctrl.context_menu_open = true;
+                        let has_custom = !ctrl.app_state.custom_order.is_empty()
+                            || !ctrl.app_state.hero_paths.is_empty()
+                            || ctrl.app_state.stage_origin.is_some()
+                            || !ctrl.app_state.stage_positions.is_empty();
+                        let theme_label = ctrl.app_state.theme_mode.label();
                         match hit {
                             HitTarget::Item(idx) => {
                                 ctrl.selected_item = Some(idx);
                                 ctrl.explicit_selection = true;
                                 let item_tup = ctrl.layout.items.get(idx).map(|it| {
-                                    let is_vis =
-                                        ctrl.desktop_visible_set.contains(&it.item.path_key());
-                                    (it.item.clone(), it.is_desktop_item, is_vis)
+                                    let key = it.item.path_key();
+                                    let is_desk = ctrl.desktop_path_set.contains(&key);
+                                    let is_extra = ctrl.extra_path_set.contains(&key);
+                                    let is_vis = ctrl.desktop_visible_set.contains(&key);
+                                    (it.item.clone(), is_desk, is_extra, is_vis)
                                 });
-                                (
-                                    item_tup,
-                                    ctrl.app_state.clean_desktop,
-                                    !ctrl.app_state.custom_order.is_empty()
-                                        || !ctrl.app_state.hero_paths.is_empty()
-                                        || ctrl.app_state.stage_origin.is_some()
-                                        || !ctrl.app_state.stage_positions.is_empty(),
-                                )
+                                (item_tup, theme_label, ctrl.app_state.clean_desktop, has_custom)
                             }
-                            _ => (
-                                None,
-                                ctrl.app_state.clean_desktop,
-                                !ctrl.app_state.custom_order.is_empty()
-                                    || !ctrl.app_state.hero_paths.is_empty()
-                                    || ctrl.app_state.stage_origin.is_some()
-                                    || !ctrl.app_state.stage_positions.is_empty(),
-                            ),
+                            _ => (None, theme_label, ctrl.app_state.clean_desktop, has_custom),
                         }
                     })
                 })
             });
-            if let Some((Some((item, is_desk, is_vis)), _, _)) = info {
+            if let Some((Some((item, is_desk, is_extra, is_vis)), _, _, _)) = info {
                 ensure_not_topmost(hwnd);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -3200,57 +3388,119 @@ unsafe extern "system" fn wnd_proc(
                     pt.y,
                     item.pinned,
                     is_desk,
+                    is_extra,
                     is_vis,
                 );
+                let mut refocus = false;
                 CTRL.with(|slot| {
                     if let Ok(mut guard) = slot.try_borrow_mut() {
                         if let Some(ctrl) = guard.as_mut() {
                             ctrl.context_menu_open = false;
                             match res {
+                                ContextMenuResult::AddToKori => {
+                                    ctrl.collect_external_paths(&[item.path.clone()]);
+                                    refocus = ctrl.panel_visible;
+                                }
+                                ContextMenuResult::RemoveFromKori => {
+                                    if ctrl
+                                        .preview_item
+                                        .as_ref()
+                                        .map(|p| p.path_key() == item.path_key())
+                                        .unwrap_or(false)
+                                    {
+                                        ctrl.preview_item = None;
+                                        ctrl.preview_text = None;
+                                    }
+                                    ctrl.app_state.remove_path(&item.path);
+                                    let _ = ctrl.app_state.save(&ctrl.state_path);
+                                    ctrl.reload_desktop();
+                                    refocus = ctrl.panel_visible;
+                                }
                                 ContextMenuResult::ToggleDesktopVisible => {
                                     ctrl.toggle_desktop_visible(&item.path);
+                                    refocus = ctrl.panel_visible;
                                 }
-                                ContextMenuResult::TogglePin => ctrl.toggle_pin(&item),
+                                ContextMenuResult::TogglePin => {
+                                    ctrl.toggle_pin(&item);
+                                    refocus = ctrl.panel_visible;
+                                }
                                 ContextMenuResult::MoveToColumn(col) => {
                                     ctrl.app_state.set_hero_pinned(&item.path, false);
                                     ctrl.app_state.set_column_override(&item.path, col);
                                     let _ = ctrl.app_state.save(&ctrl.state_path);
                                     ctrl.reload_desktop();
+                                    refocus = ctrl.panel_visible;
                                 }
                                 ContextMenuResult::ExecutedNative => ctrl.reload_desktop(),
-                                ContextMenuResult::None => {}
+                                ContextMenuResult::None => {
+                                    refocus = ctrl.panel_visible;
+                                }
                             }
                         }
                     }
                 });
-            } else if let Some((None, clean, has_custom)) = info {
+                if refocus {
+                    force_foreground(hwnd);
+                }
+            } else if let Some((None, theme_label, clean, has_custom)) = info {
                 ensure_not_topmost(hwnd);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                let cmd = show_blank_context_menu(hwnd, pt.x, pt.y, clean, has_custom);
+                let res = show_native_desktop_background_menu(
+                    hwnd,
+                    pt.x,
+                    pt.y,
+                    theme_label,
+                    clean,
+                    has_custom,
+                );
+                let picked_paths: Vec<PathBuf> = match res {
+                    DesktopBgMenuResult::AddFiles => pick_external_files(hwnd),
+                    DesktopBgMenuResult::AddFolder => {
+                        pick_external_folder(hwnd).into_iter().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let mut refocus = false;
                 CTRL.with(|slot| {
                     if let Ok(mut guard) = slot.try_borrow_mut() {
                         if let Some(ctrl) = guard.as_mut() {
                             ctrl.context_menu_open = false;
-                            match cmd {
-                                Some(1) => {
-                                    ctrl.refresh_wallpaper_if_needed(true);
-                                    ctrl.reload_desktop();
+                            match res {
+                                DesktopBgMenuResult::AddFiles | DesktopBgMenuResult::AddFolder => {
+                                    ctrl.collect_external_paths(&picked_paths);
+                                    refocus = ctrl.panel_visible;
                                 }
-                                Some(2) => {
+                                DesktopBgMenuResult::ToggleTheme => {
+                                    ctrl.cycle_theme_mode();
+                                    refocus = ctrl.panel_visible;
+                                }
+                                DesktopBgMenuResult::ToggleCleanDesktop => {
+                                    ctrl.toggle_clean_desktop();
+                                    refocus = ctrl.panel_visible;
+                                }
+                                DesktopBgMenuResult::ResetOrder => {
                                     ctrl.app_state.reset_custom_order();
                                     let _ = ctrl.app_state.save(&ctrl.state_path);
                                     ctrl.sync_desktop_stage();
                                     ctrl.rebuild_layout();
                                     ctrl.invalidate();
+                                    refocus = ctrl.panel_visible;
                                 }
-                                Some(3) => ctrl.cycle_theme_mode(),
-                                Some(4) => ctrl.toggle_clean_desktop(),
-                                _ => {}
+                                DesktopBgMenuResult::ExecutedNative => {
+                                    ctrl.refresh_wallpaper_if_needed(false);
+                                    ctrl.reload_desktop();
+                                }
+                                DesktopBgMenuResult::None => {
+                                    refocus = ctrl.panel_visible;
+                                }
                             }
                         }
                     }
                 });
+                if refocus {
+                    force_foreground(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -3297,7 +3547,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
-            let mut delete_target: Option<(DesktopItem, Option<usize>)> = None;
+            let mut delete_target: Option<(DesktopItem, Option<usize>, bool)> = None;
             let launch_info = CTRL.with(|slot| {
                 let mut launch: Option<(PathBuf, usize, isize)> = None;
                 if let Ok(mut guard) = slot.try_borrow_mut() {
@@ -3390,13 +3640,15 @@ unsafe extern "system" fn wnd_proc(
                             ctrl.invalidate();
                         } else if vk == VK_DELETE.0 && matches!(ctrl.drag, DragInteraction::None) {
                             let target = if let Some(prev) = ctrl.preview_item.clone() {
-                                Some((prev, ctrl.selected_item))
+                                let is_extra = ctrl.extra_path_set.contains(&prev.path_key());
+                                Some((prev, ctrl.selected_item, is_extra))
                             } else if ctrl.explicit_selection {
                                 ctrl.selected_item.and_then(|idx| {
-                                    ctrl.layout
-                                        .items
-                                        .get(idx)
-                                        .map(|it| (it.item.clone(), Some(idx)))
+                                    ctrl.layout.items.get(idx).map(|it| {
+                                        let is_extra =
+                                            ctrl.extra_path_set.contains(&it.item.path_key());
+                                        (it.item.clone(), Some(idx), is_extra)
+                                    })
                                 })
                             } else {
                                 None
@@ -3412,8 +3664,13 @@ unsafe extern "system" fn wnd_proc(
                 }
                 launch
             });
-            if let Some((item, prev_idx)) = delete_target {
-                let del_ok = move_to_recycle_bin(&item.path).is_ok();
+            if let Some((item, prev_idx, is_extra)) = delete_target {
+                // External collected items are only removed from Kori — never delete real disk files.
+                let del_ok = if is_extra {
+                    true
+                } else {
+                    move_to_recycle_bin(&item.path).is_ok()
+                };
                 CTRL.with(|slot| {
                     if let Ok(mut guard) = slot.try_borrow_mut() {
                         if let Some(ctrl) = guard.as_mut() {
@@ -3430,7 +3687,9 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 ctrl.app_state.remove_path(&item.path);
                                 let _ = ctrl.app_state.save(&ctrl.state_path);
-                                ctrl.pc_index.remove_path(&item.path_key());
+                                if !is_extra {
+                                    ctrl.pc_index.remove_path(&item.path_key());
+                                }
                                 ctrl.reload_desktop();
                                 if ctrl.layout.items.is_empty() {
                                     ctrl.selected_item = None;
@@ -3571,47 +3830,6 @@ fn move_key_to_target(vec: &mut Vec<String>, key: &str, target_key: &str) {
     let removed = vec.remove(from_idx);
     let insert_idx = to_idx.min(vec.len());
     vec.insert(insert_idx, removed);
-}
-
-unsafe fn show_blank_context_menu(
-    hwnd: HWND,
-    screen_x: i32,
-    screen_y: i32,
-    clean_desktop: bool,
-    has_custom_order: bool,
-) -> Option<u32> {
-    let hmenu = CreatePopupMenu().ok()?;
-    let refresh_lbl = wide_null("刷新桌面与壁纸");
-    let reset_lbl = wide_null("重置自定义排序与桌面常驻位置");
-    let theme_lbl = wide_null("切换主题风格（自适应 / 冰瓷 / 寒夜）");
-    let clean_lbl = wide_null(if clean_desktop {
-        "显示原桌面图标"
-    } else {
-        "隐藏原桌面图标（纯净桌面）"
-    });
-
-    let _ = AppendMenuW(hmenu, MF_STRING, 1, PCWSTR(refresh_lbl.as_ptr()));
-    if has_custom_order {
-        let _ = AppendMenuW(hmenu, MF_STRING, 2, PCWSTR(reset_lbl.as_ptr()));
-    }
-    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(hmenu, MF_STRING, 3, PCWSTR(theme_lbl.as_ptr()));
-    let _ = AppendMenuW(hmenu, MF_STRING, 4, PCWSTR(clean_lbl.as_ptr()));
-
-    let cmd = TrackPopupMenuEx(
-        hmenu,
-        (TPM_LEFTALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-        screen_x,
-        screen_y,
-        hwnd,
-        None,
-    );
-    let _ = DestroyMenu(hmenu);
-    if cmd.0 > 0 {
-        Some(cmd.0 as u32)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]

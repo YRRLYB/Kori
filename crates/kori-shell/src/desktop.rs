@@ -77,6 +77,62 @@ pub fn scan_desktop(pinned_paths: &HashSet<String>) -> Vec<DesktopItem> {
     items
 }
 
+/// Build a `DesktopItem` for an arbitrary user-collected external file or folder
+/// without moving or modifying the original path on disk.
+pub fn item_from_path(path: &Path, pinned_paths: &HashSet<String>) -> Option<DesktopItem> {
+    let meta = std::fs::metadata(path).ok()?;
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    let is_dir = meta.is_dir();
+    let ext = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+
+    let display_name = if is_dir {
+        file_name
+    } else if ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url") {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or(file_name);
+        clean_shortcut_display_name(&stem)
+    } else {
+        file_name
+    };
+
+    let modified_unix = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let engine = DefaultRuleEngine;
+    let category = engine.categorize(&ext, is_dir);
+    let pinned = pinned_paths.contains(&key);
+
+    Some(DesktopItem {
+        id: key,
+        name: display_name,
+        path: path.to_path_buf(),
+        ext,
+        category,
+        size_bytes: if is_dir { 0 } else { meta.len() },
+        modified_unix,
+        is_dir,
+        is_public: false,
+        pinned,
+    })
+}
+
 fn read_dir_items(
     dir: &Path,
     is_public: bool,
