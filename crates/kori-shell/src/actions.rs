@@ -12,7 +12,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IDataObject, CLSCTX_INPROC_SERVER,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
     DROPEFFECT_MOVE,
@@ -20,11 +24,12 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IContextMenu, IContextMenu2, IContextMenu3, IFileOpenDialog, IShellFolder,
-    SHBindToObject, SHBindToParent, SHFileOperationW, SHGetDesktopFolder, SHParseDisplayName,
-    ShellExecuteW, CMF_NORMAL, CMINVOKECOMMANDINFO, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR,
-    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
+    DragQueryFileW, FileOpenDialog, IContextMenu, IContextMenu2, IContextMenu3, IFileOpenDialog,
+    IShellFolder, SHBindToObject, SHBindToParent, SHFileOperationW, SHGetDesktopFolder,
+    SHParseDisplayName, ShellExecuteW, CMF_NORMAL, CMINVOKECOMMANDINFO, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -814,5 +819,96 @@ pub fn pick_external_folder(hwnd: HWND) -> Option<PathBuf> {
         let path = pwstr.to_string().ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         CoTaskMemFree(Some(pwstr.0 as _));
         path
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ClipboardPayload {
+    Files(Vec<PathBuf>),
+    Text(String),
+    Empty,
+}
+
+/// Read copied Explorer files (`CF_HDROP`) or Unicode text (`CF_UNICODETEXT`) from clipboard.
+pub fn read_clipboard_payload(hwnd: HWND) -> ClipboardPayload {
+    const CF_UNICODETEXT_FMT: u32 = 13;
+    const CF_HDROP_FMT: u32 = 15;
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return ClipboardPayload::Empty;
+        }
+        let result = if let Ok(hdata) = GetClipboardData(CF_HDROP_FMT) {
+            let hdrop = HDROP(hdata.0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if written > 0 {
+                        paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..written as usize])));
+                    }
+                }
+            }
+            if paths.is_empty() {
+                ClipboardPayload::Empty
+            } else {
+                ClipboardPayload::Files(paths)
+            }
+        } else if let Ok(hdata) = GetClipboardData(CF_UNICODETEXT_FMT) {
+            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(hdata.0)) as *const u16;
+            let text = if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 4096 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(hdata.0));
+                String::from_utf16_lossy(slice)
+            } else {
+                String::new()
+            };
+            if text.is_empty() {
+                ClipboardPayload::Empty
+            } else {
+                ClipboardPayload::Text(text)
+            }
+        } else {
+            ClipboardPayload::Empty
+        };
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Copy a UTF-16 string to the Windows clipboard.
+pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    const CF_UNICODETEXT_FMT: u32 = 13;
+    let wide = wide_null(text);
+    let byte_len = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(
+            CF_UNICODETEXT_FMT,
+            windows::Win32::Foundation::HANDLE(hmem.0),
+        )
+        .is_ok();
+        let _ = CloseClipboard();
+        ok
     }
 }

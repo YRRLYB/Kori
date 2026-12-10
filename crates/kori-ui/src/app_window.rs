@@ -14,13 +14,18 @@ use kori_core::{
     RuleEngine, SearchFilter, Theme, ThemeMode, UsageMemory,
 };
 use kori_shell::actions::{
-    move_to_recycle_bin, open_item, pick_external_files, pick_external_folder, reveal_in_explorer,
-    show_native_context_menu, show_native_desktop_background_menu, start_file_drag,
-    ContextMenuResult, DesktopBgMenuResult,
+    copy_text_to_clipboard, move_to_recycle_bin, open_item, pick_external_files,
+    pick_external_folder, read_clipboard_payload, reveal_in_explorer, show_native_context_menu,
+    show_native_desktop_background_menu, start_file_drag, ClipboardPayload, ContextMenuResult,
+    DesktopBgMenuResult,
 };
 use kori_shell::autostart::{ensure_autostart_enforced, is_autostart_enabled, set_autostart_enabled};
 use kori_shell::desktop::{item_from_path, now_unix, scan_desktop, DesktopWatcher};
 use kori_shell::desktop_icons::DesktopIconGuard;
+use kori_shell::explorer_menu::{
+    decode_collect_copydata, ensure_explorer_menu_synced, is_explorer_menu_enabled,
+    set_explorer_menu_enabled,
+};
 use kori_shell::hooks::{
     is_game_or_fullscreen_foreground, DesktopDoubleClickHook, HotCornerWatcher,
 };
@@ -29,8 +34,8 @@ use kori_shell::metrics::trim_working_set;
 use kori_shell::pc_search::{PcSearchHit, PcSearchIndex};
 use kori_shell::tray::{
     show_tray_menu, TrayIcon, TRAY_CMD_AUTOSTART, TRAY_CMD_AUTO_MINIMIZE, TRAY_CMD_CLEAN_DESKTOP,
-    TRAY_CMD_EXIT, TRAY_CMD_GAME_MODE, TRAY_CMD_HOTCORNER, TRAY_CMD_REFRESH, TRAY_CMD_REINDEX,
-    TRAY_CMD_THEME, TRAY_CMD_TOGGLE,
+    TRAY_CMD_EXIT, TRAY_CMD_EXPLORER_MENU, TRAY_CMD_GAME_MODE, TRAY_CMD_HOTCORNER,
+    TRAY_CMD_REFRESH, TRAY_CMD_REINDEX, TRAY_CMD_THEME, TRAY_CMD_TOGGLE,
 };
 use kori_shell::wallpaper::{current_wallpaper_path, sample_wallpaper_palette, WallpaperPalette};
 use kori_shell::window_manager::{
@@ -71,10 +76,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HWND_NOTOPMOST, HWND_TOP,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, MSG, PM_NOREMOVE, PM_REMOVE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -85,6 +91,8 @@ const TIMER_CARET: usize = 9003;
 const CARET_BLINK_MS: u32 = 530;
 const TIMER_PREWARM: usize = 9004;
 const PREWARM_DELAY_MS: u32 = 850;
+const TIMER_TOAST: usize = 9005;
+const TOAST_DURATION_MS: u32 = 2200;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -361,6 +369,8 @@ struct Controller {
     focus_x: Spring,
     focus_y: Spring,
     focus_alpha: Spring,
+    toast_text: String,
+    toast_alpha: Spring,
     item_anims: HashMap<String, ItemAnim>,
     exiting_items: Vec<ExitingItemAnim>,
     frame_poses: Vec<AnimatedItemPose>,
@@ -495,6 +505,7 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
         let dip_w = ww as f32 * 96.0 / dpi;
         let dip_h = wh as f32 * 96.0 / dpi;
         let enforced_autostart = app_state.autostart_enforced;
+        let explorer_menu_enabled = app_state.explorer_menu_enabled;
         let initial_minimize = !start_hidden && app_state.auto_minimize_others;
         let stage_hwnd_val = desktop_stage.as_ref().map(|s| s.hwnd()).unwrap_or_default();
 
@@ -504,6 +515,10 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
                 .spawn(move || ensure_autostart_enforced(true))
                 .ok();
         }
+        std::thread::Builder::new()
+            .name("kori-explorer-menu-sync".into())
+            .spawn(move || ensure_explorer_menu_synced(explorer_menu_enabled))
+            .ok();
 
         let mut ctrl = Box::new(Controller {
             hwnd,
@@ -556,6 +571,8 @@ pub fn run_app(start_hidden: bool) -> Result<(), String> {
             focus_x: Spring::new_px(dip_w * 0.5, 1.0, 0.18),
             focus_y: Spring::new_px(dip_h * 0.5, 1.0, 0.18),
             focus_alpha: Spring::new(0.0, 1.0, 0.14),
+            toast_text: String::new(),
+            toast_alpha: Spring::new(0.0, 1.0, 0.14),
             item_anims: HashMap::new(),
             exiting_items: Vec::new(),
             frame_poses: Vec::with_capacity(128),
@@ -713,6 +730,7 @@ impl Controller {
             || !self.focus_x.is_settled()
             || !self.focus_y.is_settled()
             || !self.focus_alpha.is_settled()
+            || !self.toast_alpha.is_settled()
             || !self.exiting_items.is_empty()
             || self.item_anims.values().any(|a| {
                 a.stagger_delay > 0.0
@@ -1546,23 +1564,51 @@ impl Controller {
         self.invalidate();
     }
 
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_text = msg.into();
+        self.toast_alpha.set_target(1.0);
+        self.last_frame = Instant::now();
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TOAST, TOAST_DURATION_MS, None);
+        }
+        if self.panel_visible {
+            self.invalidate();
+        }
+    }
+
     fn collect_external_paths(&mut self, paths: &[PathBuf]) {
-        let mut added = false;
+        let mut added_names: Vec<String> = Vec::new();
+        let mut already_in = false;
         for p in paths {
             if !p.exists() {
                 continue;
             }
             let key = p.to_string_lossy().to_ascii_lowercase();
-            if self.desktop_path_set.contains(&key) {
+            if self.desktop_path_set.contains(&key) || self.extra_path_set.contains(&key) {
+                already_in = true;
                 continue;
             }
             if self.app_state.add_extra_path(p) {
-                added = true;
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| p.to_string_lossy().to_string());
+                added_names.push(name);
             }
         }
-        if added {
+        if !added_names.is_empty() {
             let _ = self.app_state.save(&self.state_path);
             self.reload_desktop();
+            if self.panel_visible {
+                if added_names.len() == 1 {
+                    self.show_toast(format!("已收到 Kori：{}（保留原位置）", added_names[0]));
+                } else {
+                    self.show_toast(format!("已收到 Kori：{} 项（保留原位置）", added_names.len()));
+                }
+            }
+        } else if already_in && self.panel_visible {
+            self.show_toast("已在 Kori 中，无需重复添加");
         }
     }
 
@@ -2079,6 +2125,7 @@ impl Controller {
         self.focus_x.step(dt);
         self.focus_y.step(dt);
         self.focus_alpha.step(dt);
+        self.toast_alpha.step(dt);
 
         for anim in self.item_anims.values_mut() {
             if anim.stagger_delay > 0.0 {
@@ -2274,6 +2321,11 @@ impl Controller {
                 self.focus_alpha.value,
             ),
             drag_state: drag_overlay.as_ref(),
+            toast: if self.toast_alpha.value > 0.01 && !self.toast_text.is_empty() {
+                Some((self.toast_text.as_str(), self.toast_alpha.value))
+            } else {
+                None
+            },
         };
         if let Some(d2d) = &self.d2d {
             render_frame(d2d, &model);
@@ -2848,6 +2900,19 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_COPYDATA => {
+            if let Some(path) = decode_collect_copydata(lparam) {
+                CTRL.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ctrl) = guard.as_mut() {
+                            ctrl.collect_external_paths(&[path]);
+                        }
+                    }
+                });
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as _);
             let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
@@ -2919,6 +2984,7 @@ unsafe extern "system" fn wnd_proc(
                         auto_min,
                         tm,
                         is_autostart_enabled(),
+                        is_explorer_menu_enabled(),
                     );
                     let op = CTRL.with(|slot| {
                         let Ok(mut guard) = slot.try_borrow_mut() else {
@@ -2949,6 +3015,13 @@ unsafe extern "system" fn wnd_proc(
                             }
                             Some(TRAY_CMD_THEME) => {
                                 ctrl.cycle_theme_mode();
+                                None
+                            }
+                            Some(TRAY_CMD_EXPLORER_MENU) => {
+                                let next = !is_explorer_menu_enabled();
+                                ctrl.app_state.explorer_menu_enabled = next;
+                                let _ = ctrl.app_state.save(&ctrl.state_path);
+                                let _ = set_explorer_menu_enabled(next);
                                 None
                             }
                             Some(TRAY_CMD_AUTOSTART) => {
@@ -3053,6 +3126,19 @@ unsafe extern "system" fn wnd_proc(
                                 && ctrl.preview_item.is_none()
                             {
                                 ctrl.caret_visible = !ctrl.caret_visible;
+                                ctrl.invalidate();
+                            }
+                        }
+                    }
+                });
+            } else if wparam.0 == TIMER_TOAST {
+                let _ = KillTimer(hwnd, TIMER_TOAST);
+                CTRL.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ctrl) = guard.as_mut() {
+                            ctrl.toast_alpha.set_target(0.0);
+                            ctrl.last_frame = Instant::now();
+                            if ctrl.panel_visible {
                                 ctrl.invalidate();
                             }
                         }
@@ -3433,6 +3519,31 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MBUTTONUP => {
+            CTRL.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ctrl) = guard.as_mut() {
+                        if ctrl.preview_item.is_some() {
+                            ctrl.preview_item = None;
+                            ctrl.preview_text = None;
+                            ctrl.rebuild_layout();
+                            ctrl.invalidate();
+                        } else {
+                            let (x, y) = ctrl.dip_from_lparam(lparam);
+                            if let HitTarget::Item(idx) = hit_test(&ctrl.layout, x, y) {
+                                ctrl.selected_item = Some(idx);
+                                ctrl.explicit_selection = true;
+                                if let Some(item) = ctrl.layout.items.get(idx).map(|i| i.item.clone())
+                                {
+                                    ctrl.open_preview(item);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             let info = CTRL.with(|slot| {
                 slot.try_borrow_mut().ok().and_then(|mut guard| {
@@ -3510,6 +3621,7 @@ unsafe extern "system" fn wnd_proc(
                                     ctrl.app_state.remove_path(&item.path);
                                     let _ = ctrl.app_state.save(&ctrl.state_path);
                                     ctrl.reload_desktop();
+                                    ctrl.show_toast("已从 Kori 移除（原文件未删除）");
                                     refocus = ctrl.panel_visible;
                                 }
                                 ContextMenuResult::ToggleDesktopVisible => {
@@ -3585,7 +3697,7 @@ unsafe extern "system" fn wnd_proc(
                                     let _ = ctrl.app_state.save(&ctrl.state_path);
                                     ctrl.sync_desktop_stage();
                                     ctrl.rebuild_layout();
-                                    ctrl.invalidate();
+                                    ctrl.show_toast("已恢复默认排列 · 按 Ctrl+Z 可撤销");
                                     refocus = ctrl.panel_visible;
                                 }
                                 DesktopBgMenuResult::UndoResetOrder => {
@@ -3593,7 +3705,7 @@ unsafe extern "system" fn wnd_proc(
                                         let _ = ctrl.app_state.save(&ctrl.state_path);
                                         ctrl.sync_desktop_stage();
                                         ctrl.rebuild_layout();
-                                        ctrl.invalidate();
+                                        ctrl.show_toast("已撤销，恢复之前的排列");
                                     }
                                     refocus = ctrl.panel_visible;
                                 }
@@ -3655,11 +3767,39 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u16;
+            if (b'1' as u16..=b'5' as u16).contains(&vk) {
+                let idx = (vk - b'1' as u16) as usize;
+                let handled = CTRL.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(ctrl) = guard.as_mut() {
+                            if ctrl.preview_item.is_none() {
+                                if let Some(&flt) = FloatFilter::ALL.get(idx) {
+                                    ctrl.filter = flt;
+                                    ctrl.selected_item = None;
+                                    ctrl.explicit_selection = false;
+                                    ctrl.rebuild_layout();
+                                    ctrl.last_frame = Instant::now();
+                                    ctrl.invalidate();
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                });
+                if handled {
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let mut delete_target: Option<(DesktopItem, Option<usize>, bool)> = None;
             let launch_info = CTRL.with(|slot| {
-                let mut launch: Option<(PathBuf, usize, isize)> = None;
+                let mut launch: Option<(PathBuf, bool, usize, isize)> = None;
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     if let Some(ctrl) = guard.as_mut() {
                         let ctrl_held = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -3680,6 +3820,59 @@ unsafe extern "system" fn wnd_proc(
                             }
                             return None;
                         }
+                        if ctrl_held && vk == b'C' as u16 {
+                            let target_item = ctrl.preview_item.clone().or_else(|| {
+                                let idx = ctrl.selected_item.or_else(|| match ctrl.hover {
+                                    HitTarget::Item(i) => Some(i),
+                                    _ => (!ctrl.query.trim().is_empty()
+                                        && !ctrl.layout.items.is_empty())
+                                    .then_some(0),
+                                })?;
+                                ctrl.layout.items.get(idx).map(|it| it.item.clone())
+                            });
+                            if let Some(it) = target_item {
+                                let p_str = it.path.to_string_lossy().to_string();
+                                if copy_text_to_clipboard(hwnd, &p_str) {
+                                    ctrl.show_toast(format!("已复制路径：{}", it.name));
+                                }
+                            }
+                            return None;
+                        }
+                        if ctrl_held && vk == b'V' as u16 && ctrl.preview_item.is_none() {
+                            match read_clipboard_payload(hwnd) {
+                                ClipboardPayload::Files(paths) => {
+                                    ctrl.collect_external_paths(&paths);
+                                }
+                                ClipboardPayload::Text(raw_txt) => {
+                                    let cleaned: String = raw_txt
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(120)
+                                        .collect();
+                                    let trimmed_paste = cleaned.trim();
+                                    if !trimmed_paste.is_empty() {
+                                        if ctrl.select_all {
+                                            ctrl.query.clear();
+                                            ctrl.select_all = false;
+                                        }
+                                        ctrl.search_focused = true;
+                                        ctrl.caret_visible = true;
+                                        ctrl.explicit_selection = false;
+                                        ctrl.query.push_str(trimmed_paste);
+                                        ctrl.rebuild_layout();
+                                        ctrl.selected_item = if ctrl.layout.items.is_empty() {
+                                            None
+                                        } else {
+                                            Some(0)
+                                        };
+                                        ctrl.last_frame = Instant::now();
+                                        ctrl.invalidate();
+                                    }
+                                }
+                                ClipboardPayload::Empty => {}
+                            }
+                            return None;
+                        }
                         if ctrl_held
                             && vk == b'Z' as u16
                             && ctrl.preview_item.is_none()
@@ -3689,8 +3882,7 @@ unsafe extern "system" fn wnd_proc(
                                 let _ = ctrl.app_state.save(&ctrl.state_path);
                                 ctrl.sync_desktop_stage();
                                 ctrl.rebuild_layout();
-                                ctrl.last_frame = Instant::now();
-                                ctrl.invalidate();
+                                ctrl.show_toast("已撤销，恢复之前的排列");
                             }
                             return None;
                         }
@@ -3741,7 +3933,7 @@ unsafe extern "system" fn wnd_proc(
                             let idx = ctrl.selected_item.unwrap_or(0);
                             if let Some(p) = ctrl.layout.items.get(idx).map(|it| it.item.path.clone()) {
                                 let (lgen, stage_hwnd) = ctrl.begin_launch_handoff(&p);
-                                launch = Some((p, lgen, stage_hwnd));
+                                launch = Some((p, ctrl_held, lgen, stage_hwnd));
                             }
                         } else if vk == VK_TAB.0 && ctrl.preview_item.is_none() {
                             ctrl.cycle_filter(if shift_held { -1 } else { 1 });
@@ -3815,6 +4007,9 @@ unsafe extern "system" fn wnd_proc(
                                     ctrl.pc_index.remove_path(&item.path_key());
                                 }
                                 ctrl.reload_desktop();
+                                if is_extra {
+                                    ctrl.show_toast("已从 Kori 移除（原文件未删除）");
+                                }
                                 if ctrl.layout.items.is_empty() {
                                     ctrl.selected_item = None;
                                     ctrl.explicit_selection = false;
@@ -3828,8 +4023,8 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 });
-            } else if let Some((path, lgen, stage_hwnd)) = launch_info {
-                execute_launch_with_handoff(hwnd, &path, false, lgen, stage_hwnd);
+            } else if let Some((path, reveal, lgen, stage_hwnd)) = launch_info {
+                execute_launch_with_handoff(hwnd, &path, reveal, lgen, stage_hwnd);
             }
             LRESULT(0)
         }
@@ -3875,6 +4070,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_LONG_PRESS);
             let _ = KillTimer(hwnd, TIMER_CARET);
+            let _ = KillTimer(hwnd, TIMER_TOAST);
             CTRL.with(|slot| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     *guard = None;

@@ -28,6 +28,7 @@ pub const TRAY_CMD_EXIT: u32 = 1008;
 pub const TRAY_CMD_AUTO_MINIMIZE: u32 = 1009;
 pub const TRAY_CMD_REINDEX: u32 = 1010;
 pub const TRAY_CMD_GAME_MODE: u32 = 1011;
+pub const TRAY_CMD_EXPLORER_MENU: u32 = 1012;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -86,6 +87,7 @@ pub fn show_tray_menu(
     auto_minimize: bool,
     theme_mode: ThemeMode,
     autostart: bool,
+    explorer_menu: bool,
 ) -> Option<u32> {
     unsafe {
         let hmenu = CreatePopupMenu().ok()?;
@@ -104,6 +106,7 @@ pub fn show_tray_menu(
         let clean = wide_null("隐藏原桌面图标（纯净桌面）");
         let minimize = wide_null("唤出时最小化其他软件（关闭后恢复）");
         let theme = wide_null(&format!("主题风格：{}（点击切换）", theme_mode.label()));
+        let explorer_ctx = wide_null("资源管理器右键「收到 Kori」");
         let auto = wide_null("开机自启与守护托管");
         let refresh = wide_null("刷新桌面与壁纸");
         let reindex = wide_null("重建全电脑搜索索引");
@@ -130,6 +133,12 @@ pub fn show_tray_menu(
             PCWSTR(game.as_ptr()),
         );
         let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_THEME as usize, PCWSTR(theme.as_ptr()));
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if explorer_menu { MF_CHECKED } else { MF_UNCHECKED },
+            TRAY_CMD_EXPLORER_MENU as usize,
+            PCWSTR(explorer_ctx.as_ptr()),
+        );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },

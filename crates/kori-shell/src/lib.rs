@@ -2,6 +2,7 @@ pub mod actions;
 pub mod autostart;
 pub mod desktop;
 pub mod desktop_icons;
+pub mod explorer_menu;
 pub mod hooks;
 pub mod icons;
 pub mod metrics;

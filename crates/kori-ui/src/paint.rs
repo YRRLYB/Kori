@@ -80,6 +80,7 @@ pub struct PaintModel<'a> {
     pub chip_indicator: (f32, f32),
     pub focus_label_pose: (f32, f32, f32),
     pub drag_state: Option<&'a DragOverlayState>,
+    pub toast: Option<(&'a str, f32)>,
 }
 
 pub fn render_frame(d2d: &D2dContext, model: &PaintModel<'_>) {
@@ -196,6 +197,10 @@ pub fn render_frame(d2d: &D2dContext, model: &PaintModel<'_>) {
 
         if let Some(sheet) = &layout.preview_sheet {
             paint_preview_sheet(d2d, ctx, model, sheet, alpha);
+        }
+
+        if let Some((text, toast_alpha)) = model.toast {
+            paint_toast_pill(d2d, ctx, model, text, toast_alpha * ease);
         }
 
         let _ = ctx.EndDraw(None, None);
@@ -1267,5 +1272,70 @@ unsafe fn paint_action_btn(
         &d2d.formats.status,
         rect_f(rect.x, rect.y, rect.w, rect.h),
         theme.ink_primary,
+    );
+}
+
+unsafe fn paint_toast_pill(
+    d2d: &D2dContext,
+    ctx: &ID2D1DeviceContext,
+    model: &PaintModel<'_>,
+    text: &str,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 || text.is_empty() {
+        return;
+    }
+    let theme = model.theme;
+    let s = model.layout.scale;
+    let text_w = d2d.measure_text_width(9, text, &d2d.formats.status);
+    let pad_x = 18.0 * s;
+    let dot_d = 7.0 * s;
+    let dot_gap = 9.0 * s;
+    let pill_w = (text_w + pad_x * 2.0 + dot_d + dot_gap)
+        .clamp(140.0 * s, (model.layout.width - 80.0).max(200.0));
+    let pill_h = 34.0 * s;
+    let slide_y = (1.0 - a) * 10.0 * s;
+    let x = (model.layout.width - pill_w) * 0.5;
+    let y = model.layout.height - pill_h - 26.0 * s + slide_y;
+    let rad = pill_h * 0.5;
+
+    if let Some(b) = d2d.brush_with(theme.shadow.with_alpha(theme.shadow.a * 0.7 * a)) {
+        ctx.FillRoundedRectangle(
+            &round_rect_f(x - 1.0, y + 4.0, pill_w + 2.0, pill_h + 2.0, rad + 1.0),
+            b,
+        );
+    }
+    if let Some(b) = d2d.brush_with(theme.pill_surface.with_alpha((theme.pill_surface.a.max(0.84)) * a)) {
+        ctx.FillRoundedRectangle(&round_rect_f(x, y, pill_w, pill_h, rad), b);
+    }
+    if let Some(b) = d2d.brush_with(theme.pill_rim.with_alpha(theme.pill_rim.a * 0.85 * a)) {
+        ctx.DrawRoundedRectangle(
+            &round_rect_f(x + 0.75, y + 0.75, pill_w - 1.5, pill_h - 1.5, rad - 0.75),
+            b,
+            1.0,
+            None,
+        );
+    }
+    if let Some(b) = d2d.brush_with(theme.accent.with_alpha(0.95 * a)) {
+        ctx.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: x + pad_x + dot_d * 0.5,
+                    y: y + pill_h * 0.5,
+                },
+                radiusX: dot_d * 0.5,
+                radiusY: dot_d * 0.5,
+            },
+            b,
+        );
+    }
+    let tx = x + pad_x + dot_d + dot_gap;
+    let tw = (pill_w - (tx - x) - pad_x + 4.0).max(40.0);
+    d2d.draw_text(
+        text,
+        &d2d.formats.status,
+        rect_f(tx, y + 1.0, tw, pill_h - 2.0),
+        theme.ink_primary.with_alpha(theme.ink_primary.a * a),
     );
 }

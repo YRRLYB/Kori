@@ -92,6 +92,8 @@ pub struct AppState {
     pub auto_minimize_others: bool,
     #[serde(default = "default_true")]
     pub autostart_enforced: bool,
+    #[serde(default = "default_true")]
+    pub explorer_menu_enabled: bool,
     pub column_overrides: HashMap<String, ColumnKind>,
     #[serde(default)]
     pub custom_order: Vec<String>,
@@ -118,6 +120,7 @@ impl Default for AppState {
             list_view: false,
             auto_minimize_others: true,
             autostart_enforced: true,
+            explorer_menu_enabled: true,
             column_overrides: HashMap::new(),
             custom_order: Vec::new(),
             hero_paths: Vec::new(),

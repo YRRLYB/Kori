@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use kori_core::AppState;
 use kori_shell::desktop_icons::restore_desktop_icons_global;
+use kori_shell::explorer_menu::{normalize_collected_path, send_collect_to_running_instance};
 use kori_shell::window_manager::restore_minimized_windows_global;
 use kori_shell::WM_APP_TOGGLE_PANEL;
 use std::os::windows::process::CommandExt;
@@ -86,6 +88,21 @@ fn run_guardian(show_first: bool, early_boot: bool) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--collect") {
+        if let Some(raw) = args.get(pos + 1) {
+            if let Some(path) = normalize_collected_path(raw) {
+                if path.exists() && !send_collect_to_running_instance(&path) {
+                    let state_path = AppState::default_config_path();
+                    let mut st = AppState::load(&state_path);
+                    if st.add_extra_path(&path) {
+                        let _ = st.save(&state_path);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--guardian") {
         let show_first = args.iter().any(|a| a == "--show-first");
         let early_boot = args.iter().any(|a| a == "--early-boot");
