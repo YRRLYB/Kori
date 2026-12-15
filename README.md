@@ -29,3 +29,9 @@
 cargo test --workspace --offline
 cargo build --release --offline
 ```
+
+---
+
+<p align="center">
+  <img src="signature.svg" alt="Yrrlyb Signature" width="200">
+</p>
